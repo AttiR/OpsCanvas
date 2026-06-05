@@ -1,0 +1,4 @@
+# Dev tooling — install: pip install -r requirements-dev.txt
+ruff
+pytest
+pytest-asyncio
