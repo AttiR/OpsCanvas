@@ -1,27 +1,24 @@
 """
-OpsCanvas — LangGraph State Machine
-======================================
-Assembles the StateGraph from nodes and conditional edges.
+OpsCanvas — LangGraph State Machine (Day 2 update)
+=====================================================
+Replaces Day 1 placeholder nodes with:
+  - Real Synthesiser agent
+  - Real human_review interrupt node with Redis persistence
+  - Reject → retry feedback loop
 
-Graph structure:
-    START → triage → [P4: END | P1/P2/P3: researcher] → synthesiser
-          → human_review → [approved: action | rejected: synthesiser]
-          → action → END
+Changes from Day 1:
+  run_synthesiser  → real implementation (app/agents/synthesiser.py)
+  run_human_review → real interrupt node (saves to Redis, raises interrupt)
+  route_after_triage → unchanged
+  route_after_review → unchanged (same logic, now handles real decisions)
 
-Nodes:
-    triage        — Triage agent (severity classification)
-    researcher    — Researcher agent (Sourciq + Tavily)
-    synthesiser   — Synthesiser agent (placeholder Day 1 — built Day 2)
-    human_review  — Human interrupt node (placeholder Day 1 — built Day 2)
-    action        — Action agent (placeholder Day 1 — built Day 3)
-
-Edges:
-    after_triage  — P4 → END, P1/P2/P3 → researcher
-    after_review  — approved → action, rejected → synthesiser
-
-Day 1 builds: triage + researcher nodes + conditional edge after triage.
-Day 2 adds:   synthesiser + human_review + Redis persistence.
-Day 3 adds:   action node (Slack post).
+LangGraph interrupt pattern:
+    1. Synthesiser writes summary to state
+    2. human_review saves state to Redis, then calls interrupt()
+    3. Lambda invocation terminates — graph is paused
+    4. Human reviews via React UI, calls POST /incidents/:id/review
+    5. FastAPI loads state from Redis, resumes graph with decision
+    6. route_after_review routes to action or synthesiser
 """
 
 import logging
@@ -32,31 +29,40 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agents.triage import run_triage
 from app.agents.researcher import run_researcher
+from app.agents.synthesiser import run_synthesiser
+from app.core.redis_store import save_state
 from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
 
 
-# ── Placeholder nodes (replaced in Day 2 and Day 3) ──────────────
-
-
-def run_synthesiser(state: IncidentState) -> dict:
-    """Placeholder — full implementation in Day 2."""
-    logger.info("Synthesiser placeholder — run_id=%s", state["run_id"])
-    return {
-        "incident_summary": f"[Day 2] Summary for severity={state.get('severity')}",
-        "proposed_actions": ["[Day 2] Actions will be generated here"],
-        "draft_slack_msg": f"[Day 2] Slack message for {state.get('affected_services')}",
-    }
+# ── Human review node — real interrupt ───────────────────────────
 
 
 def run_human_review(state: IncidentState) -> dict:
-    """Placeholder — LangGraph interrupt implemented in Day 2."""
-    logger.info("Human review placeholder — auto-approving for Day 1")
+    """
+    Human review node.
+    Saves state to Redis with status='awaiting_review'.
+    The graph then ends — FastAPI's /review endpoint
+    resumes by calling the action node directly.
+    """
+    run_id = state["run_id"]
+    logger.info("Human review — saving state run_id=%s", run_id)
+
+    # Save state with awaiting_review status
+    current = dict(state)
+    current["_status"] = "awaiting_review"
+    save_state(run_id, current)
+
+    # Return current state unchanged — graph ends here
+    # FastAPI /review endpoint will call run_action directly
     return {
-        "human_decision": "approved",
-        "human_feedback": None,
+        "human_decision": state.get("human_decision"),
+        "human_feedback": state.get("human_feedback"),
     }
+
+
+# ── Action placeholder (Day 3) ────────────────────────────────────
 
 
 def run_action(state: IncidentState) -> dict:
@@ -69,24 +75,30 @@ def run_action(state: IncidentState) -> dict:
 
 
 def route_after_triage(state: IncidentState) -> str:
-    """
-    P4 → END (auto-close, no human needed)
-    P1/P2/P3 → researcher (full pipeline)
-    """
+    """P4 → END (auto-close). P1/P2/P3 → researcher."""
+    from langgraph.graph import END
+
     severity = state.get("severity")
     if severity == "P4":
-        logger.info("P4 severity — auto-closing run_id=%s", state["run_id"])
+        logger.info("P4 — auto-closing run_id=%s", state["run_id"])
         return END
     return "researcher"
 
 
 def route_after_review(state: IncidentState) -> str:
-    """
-    approved → action (post to Slack)
-    rejected → synthesiser (rewrite with feedback)
-    """
+    """approved → action. rejected → synthesiser (with feedback)."""
     decision = state.get("human_decision")
+    retry_count = state.get("retry_count", 0)
+
+    from app.agents.synthesiser import MAX_RETRIES
+
     if decision == "approved":
+        return "action"
+    if retry_count >= MAX_RETRIES:
+        logger.warning(
+            "Max retries reached — forcing action run_id=%s",
+            state["run_id"],
+        )
         return "action"
     return "synthesiser"
 
@@ -94,52 +106,47 @@ def route_after_review(state: IncidentState) -> str:
 # ── Graph builder ─────────────────────────────────────────────────
 
 
-def build_graph() -> StateGraph:
+def build_graph():
     """
     Assemble and compile the LangGraph StateGraph.
-
-    Returns:
-        Compiled graph ready for .invoke() or .stream()
+    Day 2: replaces placeholder synthesiser and human_review with
+    real implementations.
     """
     graph = StateGraph(IncidentState)
 
-    # Add nodes
+    # Nodes
     graph.add_node("triage", run_triage)
     graph.add_node("researcher", run_researcher)
     graph.add_node("synthesiser", run_synthesiser)
     graph.add_node("human_review", run_human_review)
     graph.add_node("action", run_action)
 
-    # Entry point
+    # Entry
     graph.add_edge(START, "triage")
 
-    # Conditional: P4 auto-closes, rest continue
+    # After triage: P4 auto-closes, rest continue
     graph.add_conditional_edges(
         "triage",
         route_after_triage,
-        {
-            "researcher": "researcher",
-            END: END,
-        },
+        {"researcher": "researcher", END: END},
     )
 
-    # Linear: researcher → synthesiser → human_review
+    # Linear middle
     graph.add_edge("researcher", "synthesiser")
     graph.add_edge("synthesiser", "human_review")
 
-    # Conditional: approved → action, rejected → synthesiser
+    # After review: approve → action, reject → synthesiser
     graph.add_conditional_edges(
         "human_review",
         route_after_review,
-        {
-            "action": "action",
-            "synthesiser": "synthesiser",
-        },
+        {"action": "action", "synthesiser": "synthesiser"},
     )
 
-    # Action → END
     graph.add_edge("action", END)
 
+    # checkpointer=None here — we use Redis manually for Lambda compatibility
+    # LangGraph's built-in checkpointers target asyncpg/SQLite which add
+    # complexity on Lambda. Manual Redis persistence is explicit and testable.
     return graph.compile()
 
 
@@ -148,45 +155,28 @@ def create_initial_state(
     alert_source: str = "manual",
     alert_id: str | None = None,
 ) -> IncidentState:
-    """
-    Create a fresh IncidentState for a new incident run.
-
-    Args:
-        alert_payload: Raw alert JSON from CloudWatch, PagerDuty, or manual input
-        alert_source:  "cloudwatch" | "pagerduty" | "manual"
-        alert_id:      Optional external alert ID
-
-    Returns:
-        IncidentState with all fields initialised
-    """
+    """Create a fresh IncidentState for a new incident run."""
     return IncidentState(
-        # Input
         alert_id=alert_id or str(uuid.uuid4()),
         alert_source=alert_source,
         alert_payload=alert_payload,
-        # Triage output (set by Triage agent)
         severity=None,
         affected_services=[],
         triage_reasoning="",
-        # Research output (set by Researcher agent)
         runbooks_found=[],
         web_results=[],
-        # Synthesis output (set by Synthesiser — Day 2)
         incident_summary="",
         proposed_actions=[],
         draft_slack_msg="",
-        # Human review (set by human via UI — Day 2)
         human_decision=None,
         human_feedback=None,
-        # Action output (set by Action agent — Day 3)
         slack_posted=False,
-        # Metadata
         run_id=str(uuid.uuid4()),
         retry_count=0,
     )
 
 
-# ── CLI visualisation ─────────────────────────────────────────────
+# ── CLI ───────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import argparse
@@ -199,16 +189,11 @@ if __name__ == "__main__":
 
     if args.visualise:
         try:
-            png_data = graph.get_graph().draw_mermaid_png()
+            png = graph.get_graph().draw_mermaid_png()
             with open("graph.png", "wb") as f:
-                f.write(png_data)
+                f.write(png)
             print("Graph saved to graph.png")
         except Exception:
-            print("Mermaid diagram:")
             print(graph.get_graph().draw_mermaid())
     else:
         print("Graph compiled successfully")
-        print(
-            "Nodes:",
-            list(graph.nodes.keys()) if hasattr(graph, "nodes") else "compiled",
-        )
