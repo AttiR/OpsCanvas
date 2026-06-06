@@ -29,6 +29,7 @@ import anthropic
 from pydantic import ValidationError
 
 from app.agents.models import IncidentSummary
+from app.agents.parsing import parse_llm_json
 from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
@@ -155,7 +156,7 @@ def run_synthesiser(state: IncidentState) -> dict:
     logger.debug("Synthesiser raw: %s", raw_text[:200])
 
     try:
-        data = json.loads(raw_text)
+        data = parse_llm_json(raw_text)
         result = IncidentSummary(**data)
     except (json.JSONDecodeError, ValidationError) as exc:
         logger.error("Synthesiser validation failed: %s", exc)

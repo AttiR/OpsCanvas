@@ -72,7 +72,13 @@ def verify_token(
     from google.auth.transport.requests import Request as GoogleRequest
     import requests as req
 
-    client_id = os.environ.get("GOOGLE_CLIENT_ID", "")
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip('"')
+    if not client_id:
+        logger.error("GOOGLE_CLIENT_ID not set — cannot verify tokens")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfigured: GOOGLE_CLIENT_ID missing",
+        )
     try:
         info = id_token.verify_oauth2_token(
             token,
@@ -84,7 +90,7 @@ def verify_token(
         logger.warning("Token verification failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
+            detail=f"Invalid or expired token: {exc}",
         )
 
 
@@ -155,20 +161,24 @@ class IncidentRunResponse(BaseModel):
 
 
 def _run_graph_background(run_id: str, state: dict) -> None:
-    """Execute graph in background thread."""
+    """Execute graph in background thread (initial alert → human review pause)."""
     try:
         graph = build_graph()
-        result = graph.invoke(dict(state))
-        final = dict(result)
+        graph.invoke(dict(state))
 
-        # Check if we stopped at human review
-        if final.get("_status") != "awaiting_review":
-            final["_status"] = "completed"
+        # human_review node saves awaiting_review to Redis — do not overwrite
+        saved = load_state(run_id)
+        if saved and saved.get("human_decision") == "approved":
+            logger.info("Graph done — already approved run_id=%s", run_id)
+            return
+        if saved and saved.get("_status") in ("awaiting_review", "completed"):
+            logger.info("Graph paused at human review — run_id=%s", run_id)
+            return
 
+        final = dict(saved or state)
+        final["_status"] = "completed"
         save_state(run_id, final)
-        logger.info(
-            "Graph run complete — run_id=%s status=%s", run_id, final.get("_status")
-        )
+        logger.info("Graph run complete — run_id=%s", run_id)
     except Exception as exc:
         logger.error("Graph failed — run_id=%s: %s", run_id, exc)
         try:
@@ -180,17 +190,44 @@ def _run_graph_background(run_id: str, state: dict) -> None:
             pass
 
 
+def _run_synthesiser_retry_background(run_id: str, state: dict) -> None:
+    """Re-run synthesiser → human_review after engineer rejection."""
+    try:
+        from app.agents.synthesiser import run_synthesiser
+        from app.graph.builder import run_human_review
+
+        current = load_state(run_id) or dict(state)
+
+        # Do not clobber an approval that already completed
+        if current.get("_status") == "completed":
+            logger.info("Retry skipped — already completed run_id=%s", run_id)
+            return
+        if current.get("human_decision") == "approved":
+            logger.info("Retry skipped — already approved run_id=%s", run_id)
+            return
+
+        current.update(run_synthesiser(current))
+        run_human_review(current)  # saves awaiting_review to Redis
+        logger.info("Synthesiser retry complete — run_id=%s", run_id)
+    except Exception as exc:
+        logger.error("Synthesiser retry failed — run_id=%s: %s", run_id, exc)
+
+
 def _get_run_status(state: dict) -> str:
     """Derive human-readable status from state dict."""
     if state.get("_status") == "failed":
         return "failed"
-    if state.get("_status") == "completed":
+    if state.get("_status") == "completed" or state.get("slack_posted"):
         return "completed"
-    if state.get("slack_posted"):
-        return "completed"
-    if state.get("human_decision") is not None:
-        return "completed"
-    if state.get("incident_summary"):
+    if state.get("human_decision") == "approved":
+        return "completed" if state.get("_status") == "completed" else "running"
+    if state.get("_status") == "awaiting_review":
+        return "awaiting_review"
+    if (
+        state.get("incident_summary")
+        and state.get("human_decision") is None
+        and state.get("_status") != "running"
+    ):
         return "awaiting_review"
     return "running"
 
@@ -290,20 +327,20 @@ def review_incident(
     if body.decision == "rejected" and not body.feedback:
         raise HTTPException(422, "feedback required when rejected")
 
-    state["human_decision"] = body.decision
-    state["human_feedback"] = body.feedback
-
     if body.decision == "rejected":
+        state["human_feedback"] = body.feedback
+        state["human_decision"] = None  # reset — awaiting fresh decision after retry
         state["retry_count"] = state.get("retry_count", 0) + 1
         state["_status"] = "running"
         save_state(run_id, state)
-        # Re-run from synthesiser
         thread = threading.Thread(
-            target=_run_graph_background, args=(run_id, state), daemon=True
+            target=_run_synthesiser_retry_background, args=(run_id, state), daemon=True
         )
         thread.start()
     else:
         # Approved — run action agent directly
+        state["human_decision"] = body.decision
+        state["human_feedback"] = body.feedback
         state["_status"] = "running"
         save_state(run_id, state)
         thread = threading.Thread(
@@ -330,10 +367,15 @@ def _run_action_background(run_id: str, state: dict) -> None:
     try:
         from app.agents.action import run_action
 
-        result = run_action(state)
-        state.update(result)
-        state["_status"] = "completed"
-        save_state(run_id, state)
+        current = load_state(run_id) or dict(state)
+        if current.get("human_decision") != "approved":
+            logger.warning("Action skipped — not approved run_id=%s", run_id)
+            return
+
+        result = run_action(current)
+        current.update(result)
+        current["_status"] = "completed"
+        save_state(run_id, current)
         logger.info("Action complete — run_id=%s", run_id)
     except Exception as exc:
         logger.error("Action failed — run_id=%s: %s", run_id, exc)
