@@ -1,0 +1,92 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02","cv03","cv04","cv11","ss01";
+  }
+
+  body {
+    @apply bg-surface text-ink font-sans text-base;
+    min-height: 100vh;
+  }
+
+  ::selection { @apply bg-brand-muted text-brand-text; }
+
+  ::-webkit-scrollbar       { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { @apply bg-edge rounded-full; }
+  ::-webkit-scrollbar-thumb:hover { @apply bg-edge-strong; }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-brand ring-offset-1;
+  }
+
+  button, input, textarea { font-family: inherit; }
+  textarea { resize: none; }
+}
+
+@layer components {
+
+  /* Card — primary surface */
+  .card {
+    @apply bg-canvas border border-edge rounded-xl shadow-sm;
+  }
+
+  /* Label caps — section headers */
+  .label-caps {
+    @apply text-2xs font-semibold text-ink-tertiary uppercase tracking-widest;
+  }
+
+  /* Severity badges */
+  .sev-badge {
+    @apply inline-flex items-center gap-1.5 px-2.5 py-1
+           rounded-full border text-xs font-semibold;
+  }
+  .sev-p1 { @apply bg-p1-bg border-p1-border text-p1-text; }
+  .sev-p2 { @apply bg-p2-bg border-p2-border text-p2-text; }
+  .sev-p3 { @apply bg-p3-bg border-p3-border text-p3-text; }
+  .sev-p4 { @apply bg-p4-bg border-p4-border text-p4-text; }
+
+  /* Severity dots */
+  .dot-p1 { @apply bg-p1-dot; }
+  .dot-p2 { @apply bg-p2-dot; }
+  .dot-p3 { @apply bg-p3-dot; }
+  .dot-p4 { @apply bg-p4-dot; }
+
+  /* Skeleton shimmer */
+  .skeleton {
+    background: linear-gradient(
+      90deg,
+      #f4f4f5 25%,
+      #ebebec 37%,
+      #f4f4f5 63%
+    );
+    background-size: 400% 100%;
+    animation: shimmer 1.4s ease infinite;
+    @apply rounded-lg;
+  }
+
+  @keyframes shimmer {
+    0%   { background-position: 100% 50%; }
+    100% { background-position: 0%   50%; }
+  }
+
+  /* Agent node states */
+  .node-pending  { @apply border-edge bg-surface text-ink-tertiary; }
+  .node-running  { @apply border-p2-border bg-p2-bg text-p2-text; }
+  .node-complete { @apply border-green-200 bg-green-50 text-green-700; }
+  .node-skipped  { @apply border-edge-subtle bg-surface text-ink-disabled; }
+}
+
+@layer utilities {
+  .scrollbar-none                    { scrollbar-width: none; }
+  .scrollbar-none::-webkit-scrollbar { display: none; }
+}

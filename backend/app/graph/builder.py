@@ -30,7 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from app.agents.triage import run_triage
 from app.agents.researcher import run_researcher
 from app.agents.synthesiser import run_synthesiser
-from app.core.redis_store import save_state
+from app.core.redis_store import load_state, save_state
 from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
@@ -49,8 +49,22 @@ def run_human_review(state: IncidentState) -> dict:
     run_id = state["run_id"]
     logger.info("Human review — saving state run_id=%s", run_id)
 
-    # Save state with awaiting_review status
-    current = dict(state)
+    existing = load_state(run_id) or {}
+    if existing.get("human_decision") == "approved":
+        logger.info("Human review skipped — already approved run_id=%s", run_id)
+        return {
+            "human_decision": existing.get("human_decision"),
+            "human_feedback": existing.get("human_feedback"),
+        }
+    if existing.get("_status") == "completed":
+        logger.info("Human review skipped — already completed run_id=%s", run_id)
+        return {
+            "human_decision": existing.get("human_decision"),
+            "human_feedback": existing.get("human_feedback"),
+        }
+
+    # Merge Redis state so we never clobber a concurrent approval
+    current = {**existing, **dict(state)}
     current["_status"] = "awaiting_review"
     save_state(run_id, current)
 
@@ -135,14 +149,10 @@ def build_graph():
     graph.add_edge("researcher", "synthesiser")
     graph.add_edge("synthesiser", "human_review")
 
-    # After review: approve → action, reject → synthesiser
-    graph.add_conditional_edges(
-        "human_review",
-        route_after_review,
-        {"action": "action", "synthesiser": "synthesiser"},
-    )
-
-    graph.add_edge("action", END)
+    # Graph pauses here — engineer reviews via API.
+    # Approve → action runs in FastAPI background thread.
+    # Reject  → synthesiser retry runs in FastAPI background thread.
+    graph.add_edge("human_review", END)
 
     # checkpointer=None here — we use Redis manually for Lambda compatibility
     # LangGraph's built-in checkpointers target asyncpg/SQLite which add
