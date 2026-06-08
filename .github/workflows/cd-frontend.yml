@@ -15,9 +15,6 @@ name: CD — Frontend
 on:
   push:
     branches: [main]
-    paths:
-      - "frontend/**"
-      - ".github/workflows/cd-frontend.yml"
   workflow_dispatch:
 
 concurrency:
@@ -30,8 +27,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    env:
+      VERCEL_TOKEN:          ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID:         ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID:     ${{ secrets.VERCEL_PROJECT_ID }}
+      VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+      VITE_API_BASE_URL:     ${{ secrets.VITE_API_BASE_URL }}
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify required secrets
+        run: |
+          missing=0
+          for name in VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID VITE_GOOGLE_CLIENT_ID VITE_API_BASE_URL; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing GitHub secret: $name (Settings → Secrets and variables → Actions)"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "See infra/secrets-reference.sh for setup instructions."
+            exit 1
+          fi
 
       - name: Set up Node 22
         uses: actions/setup-node@v4
@@ -44,37 +62,20 @@ jobs:
         run: npm install -g vercel@latest
 
       - name: Pull Vercel environment
-        run: |
-          vercel pull --yes \
-            --environment=production \
-            --token=${{ secrets.VERCEL_TOKEN }}
+        run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
         working-directory: frontend
-        env:
-          VERCEL_ORG_ID:     ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
 
       - name: Build for production
-        run: |
-          vercel build --prod \
-            --token=${{ secrets.VERCEL_TOKEN }}
+        run: vercel build --prod --token="$VERCEL_TOKEN"
         working-directory: frontend
-        env:
-          VERCEL_ORG_ID:         ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID:     ${{ secrets.VERCEL_PROJECT_ID }}
-          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
-          VITE_API_BASE_URL:     ${{ secrets.VITE_API_BASE_URL }}
 
       - name: Deploy to Vercel production
         id: deploy
         run: |
-          URL=$(vercel deploy --prebuilt --prod \
-            --token=${{ secrets.VERCEL_TOKEN }})
+          URL=$(vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN")
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Deployed to: $URL"
         working-directory: frontend
-        env:
-          VERCEL_ORG_ID:     ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
 
       - name: Smoke test frontend
         run: |
