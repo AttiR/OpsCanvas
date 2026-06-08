@@ -25,7 +25,7 @@
 
 **Multi-agent incident response orchestration with human-in-the-loop approval.** When a production alert fires, four AI agents execute in a LangGraph state machine — triage, research, synthesis, and action. Every action requires explicit human approval before it executes.
 
-**Live:** https://opscanvas.vercel.app &nbsp;·&nbsp; **API:** https://your-lambda.execute-api.eu-north-1.amazonaws.com/prod/health
+**Live:**https://opscanvas-pi.vercel.app  &nbsp;·&nbsp; **API:** https://w0r1dagwvd.execute-api.eu-north-1.amazonaws.com
 
 ---
 
