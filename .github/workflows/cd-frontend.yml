@@ -15,9 +15,6 @@ name: CD — Frontend
 on:
   push:
     branches: [main]
-    paths:
-      - "frontend/**"
-      - ".github/workflows/cd-frontend.yml"
   workflow_dispatch:
 
 concurrency:
