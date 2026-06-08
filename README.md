@@ -23,134 +23,98 @@
   <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat"/>
 </p>
 
-**Multi-agent incident response orchestration.** When an alert fires, OpsCanvas deploys four specialised AI agents in a LangGraph state machine: Triage classifies severity, Researcher queries Sourciq runbooks and live status pages, Synthesiser drafts a structured incident summary, and human-in-the-loop approval gates every action before it executes.
+**Multi-agent incident response orchestration with human-in-the-loop approval.** When a production alert fires, four AI agents execute in a LangGraph state machine — triage, research, synthesis, and action. Every action requires explicit human approval before it executes.
 
-**Live:** [opscanvas.vercel.app](https://opscanvas.vercel.app) &nbsp;·&nbsp; **API:** [Health check](https://your-lambda-url.execute-api.eu-north-1.amazonaws.com/prod/health)
-
----
-
-## The problem
-
-Incident response is the most time-critical activity in software operations. When a production system degrades at 2am, the on-call engineer must:
-
-1. Parse the alert and classify its severity
-2. Find the relevant runbook across distributed documentation systems
-3. Check external dependency status pages for upstream failures
-4. Synthesise all context into a coherent incident summary
-5. Decide on immediate actions and communicate to stakeholders
-6. Create a ticket and post to the incident Slack channel
-
-Each of these steps requires context from a different source. A senior SRE does this efficiently because they have accumulated institutional knowledge — they know where the runbooks live, which dependencies are flaky, what worked last time. A junior engineer does not. Even senior engineers make mistakes at 2am under pressure.
-
-OpsCanvas automates the information gathering and synthesis stages while keeping humans in control of decisions. The system does not act autonomously — it prepares and presents, then waits for human approval before any external action executes.
+**Live:** https://opscanvas.vercel.app &nbsp;·&nbsp; **API:** https://your-lambda.execute-api.eu-north-1.amazonaws.com/prod/health
 
 ---
 
-## What makes this a senior-level system
+## The problem this solves
 
-Most "AI for incident response" demos pass an alert to an LLM and display the output. OpsCanvas is architecturally different in three ways:
+Incident response has a context-gathering problem, not a decision-making problem.
 
-**Explicit state management with LangGraph.** The agent workflow is a typed state machine with named nodes and conditional edges. The graph structure is visible, debuggable, and testable independently of the LLMs driving it. This is the key difference from CrewAI or AutoGen: state transitions are explicit, not emergent.
+When an alert fires, an on-call engineer must simultaneously: classify severity, identify affected services, locate the relevant runbook across distributed documentation systems, check upstream dependency status pages, synthesise all context into a coherent summary, and communicate it to stakeholders. Each step requires context from a different source. At 2am, under pressure, with a degraded system, this takes 20–30 minutes.
 
-**Structured output at every agent boundary.** Each agent returns a Pydantic model, not a string. The Triage agent returns `TriageResult(severity, affected_services, initial_assessment)`. The Researcher agent returns `ResearchResult(runbooks_found, status_page_data, similar_incidents)`. These typed boundaries mean failures are caught at agent handoffs, not silently propagated as hallucinated strings.
+OpsCanvas automates the information-gathering and synthesis stages while preserving human judgment on the decision. The engineer receives a structured, cited incident summary with proposed actions. They approve or reject — with feedback if rejecting, which causes the Synthesiser agent to rewrite. Only after explicit approval does the Action agent post to Slack.
 
-**Human-in-the-loop as a first-class workflow node.** The approval gate is not an afterthought — it is a named node in the LangGraph state machine with a defined interrupt mechanism. The graph literally pauses and waits for human input. This models the correct pattern for AI systems with real-world consequences: automation with oversight, not automation instead of oversight.
+The design principle: **automation that serves human judgment, not automation that replaces it.**
+
+---
+
+## What makes this a Different system
+
+Most "AI for incident response" tools pass an alert to an LLM and display the output. OpsCanvas is architecturally different in three ways that matter in production.
+
+**Explicit state management.** The agent workflow is a LangGraph `StateGraph` with a typed `IncidentState` TypedDict, named nodes, and conditional edges defined in code. Every state transition is inspectable, debuggable, and independently testable. This is the key difference from CrewAI or AutoGen: state transitions are explicit, not emergent from role prompts. For a system that posts to Slack and may create tickets, you need to know exactly what state produced each action.
+
+**Typed boundaries at every agent handoff.** Each agent returns a Pydantic model — `TriageResult`, `ResearchResult`, `IncidentSummary`. Failures are caught at the handoff boundary and produce immediate, specific errors. A missing field from Claude's JSON output raises a `ValidationError` at the agent boundary, not a `KeyError` three nodes later in the pipeline.
+
+**Human-in-the-loop as a first-class graph node.** The approval gate is not a callback or a poll-until-approved loop. It is a named node in the state machine. The graph saves state to Redis, terminates the Lambda invocation, and the resume is triggered by the human's POST to `/api/incidents/:id/review`. This models correct production behaviour: state persists across compute boundaries, human review can take hours, and the system remains consistent.
 
 ---
 
 ## Agent architecture
 
 ```
-Incoming alert (PagerDuty webhook / CloudWatch alarm / manual)
+Incoming alert (CloudWatch / PagerDuty / manual)
          │
          ▼
-┌────────────────────────────────────────────────────────────┐
-│              LangGraph State Machine                        │
-│                                                            │
-│  ┌─────────────┐                                           │
-│  │   TRIAGE    │  Classify severity (P1/P2/P3/P4)          │
-│  │   AGENT     │  Identify affected services               │
-│  │             │  Output: TriageResult (typed Pydantic)    │
+┌─────────────────────────────────────────────────────────────┐
+│              LangGraph StateGraph (IncidentState)            │
+│                                                             │
+│  ┌─────────────┐                                            │
+│  │   TRIAGE    │  Claude → TriageResult (Pydantic)          │
+│  │   AGENT     │  severity: P1 | P2 | P3 | P4              │
+│  └──────┬──────┘  affected_services: list[str]              │
+│         │                                                   │
+│   ── P4 ──► END (auto-close, no human needed)               │
+│         │ P1 / P2 / P3                                      │
+│         ▼                                                   │
+│  ┌─────────────┐                                            │
+│  │ RESEARCHER  │  Tool 1: Sourciq /api/query (Agent 2)     │
+│  │   AGENT     │  Tool 2: Tavily web search                 │
+│  └──────┬──────┘  → ResearchResult (Pydantic)              │
+│         ▼                                                   │
+│  ┌─────────────┐                                            │
+│  │ SYNTHESISER │  Merge triage + research context           │
+│  │   AGENT     │  Draft: summary, actions, Slack message    │
+│  └──────┬──────┘  → IncidentSummary (Pydantic)             │
+│         ▼                                                   │
+│  ┌─────────────┐  ◄── React UI: Approve / Reject + feedback │
+│  │   HUMAN     │  Graph saves state to Redis, terminates    │
+│  │   REVIEW    │  Resumes on POST /incidents/:id/review     │
 │  └──────┬──────┘                                           │
-│         │ conditional edge: P4 → auto-close               │
-│         │ P1/P2/P3 → research                             │
-│         ▼                                                  │
-│  ┌─────────────┐                                           │
-│  │ RESEARCHER  │  Query Sourciq for relevant runbooks      │
-│  │   AGENT     │  Search web: status pages, GitHub issues  │
-│  │             │  Cross-reference similar past incidents   │
-│  │             │  Output: ResearchResult (typed Pydantic)  │
-│  └──────┬──────┘                                           │
-│         ▼                                                  │
-│  ┌─────────────┐                                           │
-│  │ SYNTHESISER │  Merge triage + research context          │
-│  │   AGENT     │  Draft incident summary (structured)      │
-│  │             │  Propose immediate actions                │
-│  │             │  Output: IncidentSummary (typed Pydantic) │
-│  └──────┬──────┘                                           │
-│         ▼                                                  │
-│  ┌─────────────┐                                           │
-│  │   HUMAN     │  ← React UI: approve / reject / edit     │
-│  │   REVIEW    │  Graph pauses here (LangGraph interrupt)  │
-│  │ (interrupt) │  Human can modify summary before approve  │
-│  └──────┬──────┘                                           │
-│         │ approve → execute                                │
-│         │ reject  → loop back to Synthesiser + feedback   │
-│         ▼                                                  │
-│  ┌─────────────┐                                           │
-│  │   ACTION    │  Post approved summary to Slack           │
-│  │   AGENT     │  Create JIRA incident ticket              │
-│  │             │  Update incident status                   │
+│         │ approve → action · reject → synthesiser + retry   │
+│         ▼                                                   │
+│  ┌─────────────┐                                            │
+│  │   ACTION    │  Slack Block Kit post to #incidents        │
+│  │   AGENT     │  Severity-coded colour, cited summary      │
 │  └─────────────┘                                           │
-└────────────────────────────────────────────────────────────┘
+└─────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Why LangGraph over CrewAI
+## Sourciq integration — Agent 2 as a knowledge tool
 
-| Concern | LangGraph | CrewAI |
-|---------|-----------|--------|
-| State management | Explicit typed state object passed between nodes | Implicit — agents share memory through framework abstractions |
-| Control flow | Conditional edges defined in code — visible and testable | Role-based — emergent from agent prompts |
-| Human-in-the-loop | First-class interrupt mechanism built into the graph | Bolted on via callbacks |
-| Debugging | Single state object at every node — inspectable | Hard to trace which agent produced which output |
-| Production suitability | Deterministic graph structure — same input = same path | Non-deterministic by design |
-| Portfolio signal | Shows understanding of state machine theory | Shows ability to use a framework |
+OpsCanvas (Agent 3) calls Sourciq (Agent 2) as an external HTTP tool inside the Researcher agent.
 
-The correct choice for production incident response is LangGraph. Determinism, traceability, and human oversight are not optional in a system that posts to Slack and creates tickets.
+When the Researcher agent runs, it builds a context-aware question from the alert payload and calls Sourciq's `/api/query` endpoint:
 
----
-
-## Tech stack
-
-| Layer | Technology | Rationale |
-|-------|-----------|-----------|
-| Agent orchestration | LangGraph 0.2 | Explicit state machine; human-in-the-loop interrupt; production-grade |
-| LLM | Claude Sonnet | All 4 agents; structured output via tool_use; consistent instruction following |
-| Web search | Tavily API | Structured web search for status pages and known issues; free tier |
-| Knowledge base | Sourciq (Agent 2) | Runbook retrieval via the RAG system built in this portfolio |
-| Backend | FastAPI + Python 3.12 | Async; Lambda via Mangum; same pattern as Sourciq |
-| Compute | AWS Lambda (eu-north-1) | Scale to zero; consistent with portfolio |
-| Frontend | React 18 + TypeScript strict | Approval UI; real-time graph state via WebSocket |
-| Frontend hosting | Vercel | HTTPS; CDN; free tier |
-| Auth | Google OAuth | Same pattern as Sourciq; 3 lifetime runs per account |
-| Task queue | Redis (Upstash free tier) | Agent run state persisted across Lambda invocations |
-| Notifications | Slack Webhook | Action agent output channel |
-
----
-
-## Integration with Sourciq (Agent 2)
-
-OpsCanvas calls Sourciq's `/api/query` endpoint as a tool available to the Researcher agent. When a Kubernetes pod crash-loops, the Researcher queries:
-
-```
-"What is the recovery procedure for a pod in CrashLoopBackOff?"
+```python
+# From app/integrations/sourciq.py
+response = httpx.post(
+    f"{SOURCIQ_API_URL}/api/query",
+    json={"question": "What is the recovery procedure for {alarm_name}?",
+          "namespace": "kubernetes-docs"},
+)
 ```
 
-Sourciq returns a cited answer from the indexed runbooks. The Researcher includes this in its `ResearchResult` and the Synthesiser incorporates it into the incident summary with proper attribution.
+Sourciq returns a cited answer with confidence score, drawn from indexed engineering documentation. The Researcher incorporates this into `ResearchResult.runbooks_found` and the Synthesiser uses it to write an incident summary that references specific runbook procedures.
 
-This is the portfolio coherence story: Agent 2 is the knowledge base, Agent 3 is the operational intelligence layer that uses it.
+**This is the portfolio coherence point.** Agent 2 is the knowledge infrastructure. Agent 3 is the operational intelligence layer that uses it. Each system is independently deployable and independently testable. OpsCanvas could swap Sourciq for any RAG API without changing its agent logic. Sourciq could serve any number of downstream tools without knowing about OpsCanvas.
+
+**The real problem this solves for Sourciq:** Sourciq answers questions when engineers think to ask them. OpsCanvas makes Sourciq proactive — when an alert fires, the Researcher agent automatically queries the runbook for the affected service and surfaces the answer in the incident summary. Engineers get the right documentation at the right time without needing to know it exists.
 
 ---
 
@@ -158,71 +122,197 @@ This is the portfolio coherence story: Agent 2 is the knowledge base, Agent 3 is
 
 ```python
 class IncidentState(TypedDict):
-    # Input
-    alert_id:         str
-    alert_source:     Literal["pagerduty", "cloudwatch", "manual"]
-    alert_payload:    dict[str, Any]
+    # Input (immutable after creation)
+    alert_id:          str
+    alert_source:      Literal["cloudwatch", "pagerduty", "manual"]
+    alert_payload:     dict[str, Any]
 
     # Triage output
-    severity:         Literal["P1", "P2", "P3", "P4"] | None
+    severity:          Literal["P1", "P2", "P3", "P4"] | None
     affected_services: list[str]
-    triage_reasoning: str
+    triage_reasoning:  str
 
     # Research output
-    runbooks_found:   list[RunbookResult]
-    status_page_data: list[StatusPageResult]
-    similar_incidents: list[SimilarIncident]
+    runbooks_found:    list[dict]   # from Sourciq: cited runbook answers
+    web_results:       list[dict]   # from Tavily: status pages, known issues
 
     # Synthesis output
-    incident_summary: str
-    proposed_actions: list[str]
-    draft_slack_message: str
+    incident_summary:  str
+    proposed_actions:  list[str]
+    draft_slack_msg:   str
 
     # Human review
-    human_decision:   Literal["approved", "rejected"] | None
-    human_feedback:   str | None
-    human_edits:      dict[str, str] | None
+    human_decision:    Literal["approved", "rejected"] | None
+    human_feedback:    str | None   # rejection reason for Synthesiser retry
 
     # Action output
-    slack_posted:     bool
-    jira_ticket_id:   str | None
+    slack_posted:      bool
 
     # Metadata
-    run_id:           str
-    created_at:       str
-    completed_at:     str | None
-    retry_count:      int
+    run_id:            str          # Redis key: opscanvas:run:{run_id}
+    retry_count:       int          # max 3 — prevents infinite rejection loops
 ```
 
 ---
 
-## Secrets and cost
+## Tech stack
 
-**Secrets:** Google OAuth client ID, Anthropic API key, Tavily API key, Sourciq API URL, Slack webhook URL, Upstash Redis URL. All via GitHub Secrets — zero in repository.
-
-**Cost at portfolio scale:**
-
-| Service | Cost |
-|---------|------|
-| AWS Lambda + API Gateway | $0 (free tier) |
-| Vercel | $0 (free tier) |
-| Upstash Redis | $0 (free tier — 10K commands/day) |
-| Tavily | $0 (free tier — 1K searches/month) |
-| Slack webhooks | $0 |
-| **Total infrastructure** | **$0/month** |
-
-Anthropic API: ~$0.02 per incident run (4 agent calls × ~500 tokens each at Sonnet pricing).
+| Layer | Technology | Rationale |
+|-------|-----------|-----------|
+| Agent orchestration | LangGraph 0.2 | Explicit typed state. Human-in-the-loop interrupt. Conditional edges in code. Deterministic graph — same input, same path. |
+| LLM | Claude Sonnet | All 4 agents. Structured JSON output. Reliable instruction-following on citation and format constraints. |
+| Web search | Tavily API | Structured results for LLM consumption. Purpose-built for agentic workflows. Free tier covers demo usage. |
+| Knowledge base | Sourciq (Agent 2) | Live HTTP call to Agent 2's RAG API. Loose coupling — independently deployable. |
+| State persistence | Upstash Redis | LangGraph interrupt state survives Lambda cold starts. Human review can take hours. Serverless, free tier. |
+| Notifications | Slack Block Kit | Severity-coded headers, structured actions, footer with run ID and approval attribution. |
+| Backend | FastAPI + Python 3.12 | Async-native. Same runtime as Lambda. |
+| Compute | AWS Lambda (eu-north-1) | Same region as Sourciq. Scale to zero. ~$0 at portfolio scale. |
+| Frontend | React 18 + TypeScript strict | Discriminated union `AppStatus` state machine. `usePollIncident` hook for real-time status. |
+| Frontend hosting | Vercel | Automatic HTTPS, CDN, preview deployments. |
+| Auth | Google OAuth | id_token verified server-side on every request. Credential in memory only — never localStorage. |
 
 ---
 
-## Build plan
+## Engineering decisions
 
-| Day | Deliverable |
-|-----|------------|
-| 1 | LangGraph state machine, Triage + Researcher agents, Sourciq integration |
-| 2 | Synthesiser agent, human-in-the-loop interrupt, structured Pydantic outputs |
-| 3 | Action agent (Slack), React approval UI, Google Auth, WebSocket state updates |
-| 4 | AWS Lambda deploy, GitHub Actions CI/CD, production README |
+### LangGraph over CrewAI
+
+CrewAI abstracts state into agent memory. You cannot inspect what each agent decided without parsing natural language. LangGraph gives you a typed state object at every node. For a system that posts to Slack and creates tickets, you need to know exactly what state produced each action. That requirement is non-negotiable in production incident response.
+
+### MAX_RETRIES = 3 on the Synthesiser
+
+A human can reject the incident summary indefinitely. Without a retry cap, a confused or adversarial user can block an incident from resolving. Three retries is the correct operational limit — enough to meaningfully improve the summary, not enough to create an infinite blocking condition.
+
+### Redis TTL = 24 hours
+
+If a human does not review within 24 hours, the incident state expires from Redis. The incident must be resubmitted. This is deliberate: stale incident summaries should not be acted on. A 24-hour-old P1 incident context is no longer accurate.
+
+### Sourciq as an external service, not an import
+
+The Researcher agent calls Sourciq over HTTP rather than importing it as a Python module. This is the correct production pattern. Services are loosely coupled and independently deployable. Sourciq's Lambda could be updated, scaled, or replaced without changing OpsCanvas code. OpsCanvas's Lambda could be scaled independently of Sourciq's.
+
+### Background thread execution on Lambda
+
+`POST /api/incidents` starts the graph in a background thread and returns `202 Accepted` immediately with the `run_id`. The client polls `GET /api/incidents/:id`. This avoids Lambda's 30-second timeout on the full pipeline (triage + research + synthesis takes 8–15 seconds). At production scale, replace the background thread with SQS + separate Lambda for each graph execution.
+
+### P4 auto-close conditional edge
+
+P4 (informational) alerts skip the researcher, synthesiser, human review, and action nodes entirely. The conditional edge after triage routes P4 directly to `END`. This prevents alert fatigue — not every alarm needs an engineer's attention.
+
+---
+
+## Security
+
+| Mechanism | What it prevents |
+|-----------|----------------|
+| Google id_token server-side verification | Forged authentication |
+| Credential in memory only (never localStorage) | XSS token theft |
+| `APP_ENV=prod` check removes dev bypass | Dev bypass reaching production |
+| Rate limiting: 10 req/min per IP (slowapi) | API abuse and scraping |
+| TrustedHostMiddleware | DNS rebinding attacks |
+| Global exception handler | Stack traces in error responses |
+| CORS explicit origin list (no wildcard) | Cross-origin request forgery |
+| Redis TTL = 24 hours | Stale state accumulation |
+| MAX_RETRIES = 3 | Infinite rejection loops |
+| All secrets via GitHub Secrets | Credential exposure via git history |
+
+---
+
+## API reference
+
+### POST /api/incidents
+
+Requires: `Authorization: Bearer <google_id_token>`
+
+```json
+{
+  "alert_source":  "cloudwatch",
+  "alert_payload": {
+    "AlarmName":        "CRITICAL-PaymentService-ErrorRate",
+    "AlarmDescription": "Error rate exceeded 25% for 10 minutes",
+    "NewStateValue":    "ALARM",
+    "Region":           "eu-north-1"
+  }
+}
+```
+
+Response `202 Accepted`:
+```json
+{
+  "run_id":  "a3f8c2d1-4b5e-6789-abcd-ef0123456789",
+  "status":  "running",
+  "message": "Incident run started. Poll GET /incidents/{run_id} for status."
+}
+```
+
+### GET /api/incidents/:run_id
+
+Returns current state. Poll every 3 seconds until `status` is `awaiting_review` or `completed`.
+
+Status values: `running` · `awaiting_review` · `completed` · `failed`
+
+### POST /api/incidents/:run_id/review
+
+```json
+{ "decision": "approved" }
+```
+
+```json
+{ "decision": "rejected", "feedback": "Actions too generic — add kubectl commands" }
+```
+
+`feedback` is required when `decision` is `rejected`. Returns `422` otherwise.
+
+### GET /health
+
+```json
+{ "status": "healthy", "version": "1.0.0", "agent": "opscanvas" }
+```
+
+---
+
+## Running locally
+
+**Prerequisites:** Python 3.12, Node 22, API keys for Anthropic, Tavily, Upstash Redis, Slack webhook, Google OAuth client ID. Sourciq must be running (or use the deployed Sourciq API).
+
+```bash
+git clone https://github.com/AttiR/OpsCanvas
+cd OpsCanvas
+
+# Backend
+python3.12 -m venv venv && source venv/bin/activate
+pip install -r backend/requirements.txt
+cp .env.example .env  # fill in all API keys
+
+make run              # starts API on port 8001
+
+# Frontend (separate terminal)
+cd frontend && npm install
+cp .env.local.example .env.local  # fill in VITE_ vars
+npm run dev           # starts at http://localhost:5173
+```
+
+```bash
+make test     # 58 tests — zero API/Redis/LLM calls
+make lint     # ruff check + format
+make graph    # visualise LangGraph state machine → graph.png
+make verify   # confirm all imports resolve
+```
+
+---
+
+## Cost
+
+| Service | Cost |
+|---------|------|
+| AWS Lambda + API Gateway (eu-north-1) | $0 (free tier — 1M requests/month) |
+| Upstash Redis | $0 (free tier — 10K commands/day) |
+| Tavily | $0 (free tier — 1K searches/month) |
+| Vercel | $0 (free tier) |
+| Slack webhooks | $0 |
+| **Total infrastructure** | **$0/month** |
+
+Anthropic API cost per incident run: ~$0.02 (4 agents × ~500 tokens each at Claude Sonnet pricing).
 
 ---
 
@@ -233,54 +323,54 @@ OpsCanvas/
 ├── backend/
 │   ├── app/
 │   │   ├── agents/
-│   │   │   ├── triage.py          Severity classification agent
-│   │   │   ├── researcher.py      Runbook + status page research agent
-│   │   │   ├── synthesiser.py     Incident summary generation agent
-│   │   │   └── action.py          Slack + JIRA action agent
+│   │   │   ├── triage.py        Severity classification → TriageResult
+│   │   │   ├── researcher.py    Sourciq + Tavily research → ResearchResult
+│   │   │   ├── synthesiser.py   Incident summary → IncidentSummary
+│   │   │   ├── action.py        Slack Block Kit post
+│   │   │   └── models.py        Pydantic output models for all agents
 │   │   ├── graph/
-│   │   │   ├── state.py           IncidentState TypedDict
-│   │   │   ├── nodes.py           LangGraph node functions
-│   │   │   ├── edges.py           Conditional edge logic
-│   │   │   └── builder.py         StateGraph assembly
+│   │   │   ├── state.py         IncidentState TypedDict
+│   │   │   └── builder.py       StateGraph assembly + conditional edges
 │   │   ├── api/
-│   │   │   ├── incidents.py       POST /incidents · GET /incidents/:id
-│   │   │   └── review.py          POST /incidents/:id/approve|reject
-│   │   ├── auth/                  Google OAuth (same as Sourciq)
-│   │   ├── core/                  config · models · exceptions
+│   │   │   └── incidents.py     POST/GET /incidents, POST /incidents/:id/review
+│   │   ├── core/
+│   │   │   └── redis_store.py   save/load/delete/list — Redis state persistence
 │   │   └── integrations/
-│   │       ├── sourciq.py         Sourciq RAG client
-│   │       ├── tavily.py          Web search client
-│   │       └── slack.py           Slack webhook client
-│   ├── lambda_handler.py          Mangum ASGI adapter
-│   ├── main.py                    FastAPI app
+│   │       └── sourciq.py       HTTP client for Sourciq (Agent 2)
+│   ├── lambda_handler.py        Mangum ASGI adapter
+│   ├── main.py                  FastAPI app — CORS, rate limiting, health
 │   ├── requirements.txt
-│   └── template.yaml              AWS SAM
+│   └── template.yaml            AWS SAM — Lambda + API Gateway + CloudWatch
 ├── frontend/
 │   └── src/
 │       ├── components/
-│       │   ├── IncidentCard.tsx   Incident summary display
-│       │   ├── ApprovalPanel.tsx  Human review + edit interface
-│       │   ├── AgentTimeline.tsx  Real-time graph state display
-│       │   └── AlertInput.tsx     Manual alert submission
+│       │   ├── AgentTimeline.tsx 5-node LangGraph state visualisation
+│       │   └── ApprovalPanel.tsx Human review — approve/reject/feedback
 │       ├── pages/
-│       │   ├── LoginPage.tsx
-│       │   └── DashboardPage.tsx
+│       │   ├── LoginPage.tsx    Split panel: proof points + Google auth
+│       │   └── DashboardPage.tsx Alert input → polling → review → resolved
 │       ├── context/
-│       │   └── AuthContext.tsx
-│       └── api/
-│           └── client.ts
+│       │   └── AuthContext.tsx  Google id_token in memory only
+│       ├── hooks/
+│       │   └── usePollIncident.ts Polls GET /incidents/:id every 3s
+│       ├── api/
+│       │   └── client.ts        Typed fetch wrapper, ApiError class
+│       └── types/
+│           └── api.ts           TypeScript types + EXAMPLE_ALERTS
 ├── tests/
-│   ├── test_agents.py             Agent output validation
-│   ├── test_graph.py              State machine flow tests
-│   └── test_state.py              State schema tests
+│   ├── test_graph_agents.py     State machine, Triage, Researcher (20 tests)
+│   ├── test_api_pipeline.py     Synthesiser, Redis, FastAPI contracts (25 tests)
+│   └── test_action_agent.py     Slack Block Kit, webhook mocked (13 tests)
 ├── .github/workflows/
-│   ├── ci.yml
-│   ├── cd-backend.yml
-│   └── cd-frontend.yml
-└── Makefile
+│   ├── ci.yml                   pytest + ruff + tsc + Trivy on every PR
+│   ├── cd-backend.yml           SAM deploy to Lambda on merge to main
+│   └── cd-frontend.yml          Vercel deploy on merge to main
+├── infra/
+│   └── secrets-reference.sh    All 15 secrets documented
+├── Makefile
+└── .env.example
 ```
-
 
 ---
 
-*Built by Attiu Rehman &nbsp;·&nbsp; [LinkedIn](https://linkedin.com/in/attiu-rehman) &nbsp;·&nbsp; [GitHub](https://github.com/AttiR)*
+*Built by Atti Rehman &nbsp;·&nbsp; [LinkedIn](https://www.linkedin.com/in/attirehman/) &nbsp;·&nbsp; [GitHub](https://github.com/AttiR)*

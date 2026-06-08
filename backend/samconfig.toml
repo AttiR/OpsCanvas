@@ -1,0 +1,13 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "opscanvas-prod"
+resolve_s3 = true
+s3_prefix = "opscanvas-prod"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Environment=\"prod\" SourceciqApiUrl=\"https://pqgvdsz0wc.execute-api.eu-north-1.amazonaws.com/prod\" AllowedOrigins=\"http://localhost:5173\""
+image_repositories = []
+
+[default.global.parameters]
+region = "eu-north-1"

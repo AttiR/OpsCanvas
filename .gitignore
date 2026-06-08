@@ -231,3 +231,16 @@ __pycache__/
 node_modules/
 frontend/dist/
 frontend/.env.local
+
+# Frontend build output
+frontend/dist/
+frontend/node_modules/
+
+# Frontend env (contains API keys)
+frontend/.env.local
+frontend/.env*.local
+
+# Vite default assets (not part of the project)
+frontend/src/assets/react.svg
+frontend/src/assets/vite.svg
+frontend/src/assets/hero.png
