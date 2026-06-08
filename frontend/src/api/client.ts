@@ -9,7 +9,9 @@ import type {
   SubmitAlertResponse,
 } from "../types/api";
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8001";
+const BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL?.trim() || "http://localhost:8001"
+).replace(/\/$/, "");
 
 export class ApiError extends Error {
   status: number;
@@ -35,10 +37,19 @@ async function request<T>(
     headers["Authorization"] = `Bearer ${credential}`;
   }
 
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Network error";
+    throw new ApiError(
+      0,
+      `Cannot reach API (${BASE_URL}): ${detail}. Check VITE_API_BASE_URL and CORS/ALLOWED_ORIGINS.`,
+    );
+  }
 
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
