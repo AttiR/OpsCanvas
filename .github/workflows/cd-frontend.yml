@@ -1,0 +1,96 @@
+# =================================================================
+# OpsCanvas — CD Frontend Pipeline
+# Deploys React app to Vercel on merge to main.
+#
+# GitHub Secrets required:
+#   VERCEL_TOKEN              From vercel.com → Settings → Tokens
+#   VERCEL_ORG_ID             From .vercel/project.json
+#   VERCEL_PROJECT_ID         From .vercel/project.json
+#   VITE_GOOGLE_CLIENT_ID     ...apps.googleusercontent.com
+#   VITE_API_BASE_URL         https://your-lambda.execute-api.eu-north-1.amazonaws.com/prod
+# =================================================================
+
+name: CD — Frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/cd-frontend.yml"
+  workflow_dispatch:
+
+concurrency:
+  group:              cd-frontend-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy-frontend:
+    name: "Deploy OpsCanvas frontend to Vercel"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Vercel CLI
+        run: npm install -g vercel@latest
+
+      - name: Pull Vercel environment
+        run: |
+          vercel pull --yes \
+            --environment=production \
+            --token=${{ secrets.VERCEL_TOKEN }}
+        working-directory: frontend
+        env:
+          VERCEL_ORG_ID:     ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Build for production
+        run: |
+          vercel build --prod \
+            --token=${{ secrets.VERCEL_TOKEN }}
+        working-directory: frontend
+        env:
+          VERCEL_ORG_ID:         ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID:     ${{ secrets.VERCEL_PROJECT_ID }}
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+          VITE_API_BASE_URL:     ${{ secrets.VITE_API_BASE_URL }}
+
+      - name: Deploy to Vercel production
+        id: deploy
+        run: |
+          URL=$(vercel deploy --prebuilt --prod \
+            --token=${{ secrets.VERCEL_TOKEN }})
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Deployed to: $URL"
+        working-directory: frontend
+        env:
+          VERCEL_ORG_ID:     ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Smoke test frontend
+        run: |
+          URL="${{ steps.deploy.outputs.url }}"
+          STATUS=$(curl -so /dev/null -w "%{http_code}" "$URL")
+          if [ "$STATUS" != "200" ]; then
+            echo "Frontend returned $STATUS — expected 200"
+            exit 1
+          fi
+          echo "Frontend smoke test passed: HTTP $STATUS"
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "================================================"
+          echo "  OpsCanvas frontend deployed"
+          echo "  URL: ${{ steps.deploy.outputs.url }}"
+          echo "  SHA: ${{ github.sha }}"
+          echo "================================================"

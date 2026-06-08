@@ -1,0 +1,27 @@
+# Agent orchestration
+langgraph
+langchain-anthropic
+langchain-core
+anthropic
+
+# Web search
+tavily-python
+
+# API framework
+fastapi
+mangum
+uvicorn
+pydantic
+pydantic-settings
+
+# State persistence
+redis
+
+# Auth
+google-auth
+requests
+
+# Utilities
+python-dotenv
+httpx
+slowapi

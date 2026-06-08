@@ -1,0 +1,147 @@
+# =================================================================
+# OpsCanvas — CD Backend Pipeline
+# Triggers: merge to main (after CI gate passes)
+#
+# Flow:
+#   1. sam build — package FastAPI + Mangum + LangGraph into Lambda zip
+#   2. sam deploy — deploy/update Lambda + API Gateway via CloudFormation
+#   3. Smoke test the live Lambda HTTPS endpoint
+#   4. Auto-rollback if smoke test fails
+#
+# GitHub Secrets required:
+#   AWS_ACCESS_KEY_ID         IAM user documind-deploy (reused from Sourciq)
+#   AWS_SECRET_ACCESS_KEY     IAM user documind-deploy
+#   AWS_REGION                eu-north-1
+#   ANTHROPIC_API_KEY         sk-ant-...
+#   TAVILY_API_KEY            tvly-...
+#   UPSTASH_REDIS_URL         rediss://...upstash.io
+#   UPSTASH_REDIS_TOKEN       ...
+#   SLACK_WEBHOOK_URL         https://hooks.slack.com/services/...
+#   SOURCIQ_API_URL           https://pqgvdsz0wc.execute-api.eu-north-1.amazonaws.com/prod
+#   GOOGLE_CLIENT_ID          ...apps.googleusercontent.com
+#   ALLOWED_ORIGINS           https://your-opscanvas.vercel.app
+# =================================================================
+
+name: CD — Backend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "template.yaml"
+      - ".github/workflows/cd-backend.yml"
+  workflow_dispatch:
+
+concurrency:
+  group:              cd-backend-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy-backend:
+    name: "Deploy OpsCanvas API to Lambda"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      - name: Install SAM CLI
+        run: pip install aws-sam-cli --quiet
+
+      - name: SAM build
+        run: |
+          cd backend
+          sam build --template-file template.yaml
+
+      - name: SAM deploy
+        run: |
+          cd backend
+          sam deploy \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --stack-name opscanvas-prod \
+            --region ${{ secrets.AWS_REGION }} \
+            --capabilities CAPABILITY_IAM \
+            --parameter-overrides \
+              Environment=prod \
+              AnthropicApiKey="${{ secrets.ANTHROPIC_API_KEY }}" \
+              TavilyApiKey="${{ secrets.TAVILY_API_KEY }}" \
+              UpstashRedisUrl="${{ secrets.UPSTASH_REDIS_URL }}" \
+              UpstashRedisToken="${{ secrets.UPSTASH_REDIS_TOKEN }}" \
+              SlackWebhookUrl="${{ secrets.SLACK_WEBHOOK_URL }}" \
+              SourceciqApiUrl="${{ secrets.SOURCIQ_API_URL }}" \
+              GoogleClientId="${{ secrets.GOOGLE_CLIENT_ID }}" \
+              AllowedOrigins="${{ secrets.ALLOWED_ORIGINS }}"
+
+      - name: Get Lambda URL from CloudFormation
+        id: get-url
+        run: |
+          URL=$(aws cloudformation describe-stacks \
+            --stack-name opscanvas-prod \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue" \
+            --output text)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Lambda URL: $URL"
+
+      - name: Smoke test — health check
+        run: |
+          URL="${{ steps.get-url.outputs.url }}"
+          for i in $(seq 1 6); do
+            RESP=$(curl -sf --max-time 10 "$URL/health" 2>/dev/null || echo "")
+            if echo "$RESP" | python3 -c \
+              "import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get('status')=='healthy' else 1)" \
+              2>/dev/null; then
+              echo "Health check passed: $RESP"
+              exit 0
+            fi
+            echo "  Attempt $i/6 — waiting 10s..."
+            sleep 10
+          done
+          echo "Health check failed after 60s"
+          exit 1
+
+      - name: Smoke test — auth required on /api/incidents
+        run: |
+          URL="${{ steps.get-url.outputs.url }}"
+          STATUS=$(curl -so /dev/null -w "%{http_code}" \
+            -X POST "$URL/api/incidents" \
+            -H "Content-Type: application/json" \
+            -d '{"alert_source":"manual","alert_payload":{}}')
+          echo "Unauthenticated incidents status: $STATUS"
+          if [ "$STATUS" != "401" ] && [ "$STATUS" != "403" ]; then
+            echo "Expected 401/403, got $STATUS — auth may be broken"
+            exit 1
+          fi
+          echo "Auth enforcement verified"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          aws cloudformation rollback-stack \
+            --stack-name opscanvas-prod \
+            --region ${{ secrets.AWS_REGION }} || true
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "================================================"
+          echo "  OpsCanvas backend deployed"
+          echo "  URL: ${{ steps.get-url.outputs.url }}"
+          echo "  SHA: ${{ github.sha }}"
+          echo "================================================"
