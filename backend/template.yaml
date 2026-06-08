@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  OpsCanvas — Multi-agent incident response API on AWS Lambda.
+  FastAPI app wrapped with Mangum ASGI adapter.
+  LangGraph state machine: Triage → Researcher → Synthesiser
+  → Human Review (Redis interrupt) → Action (Slack).
+
+Globals:
+  Function:
+    Timeout:     30
+    MemorySize:  512
+    Runtime:     python3.12
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+
+Parameters:
+  Environment:
+    Type:    String
+    Default: prod
+    AllowedValues: [prod, staging]
+
+  AnthropicApiKey:
+    Type:    String
+    NoEcho:  true
+
+  TavilyApiKey:
+    Type:    String
+    NoEcho:  true
+
+  UpstashRedisUrl:
+    Type:    String
+    NoEcho:  true
+
+  UpstashRedisToken:
+    Type:    String
+    NoEcho:  true
+
+  SlackWebhookUrl:
+    Type:    String
+    NoEcho:  true
+
+  SourceciqApiUrl:
+    Type:    String
+    Default: "https://pqgvdsz0wc.execute-api.eu-north-1.amazonaws.com/prod"
+
+  GoogleClientId:
+    Type:    String
+    NoEcho:  true
+
+  AllowedOrigins:
+    Type:    String
+    Default: "https://opscanvas.vercel.app"
+
+Resources:
+
+  # ── Lambda function ──────────────────────────────────────────────
+  OpsCanvasApi:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "opscanvas-api-${Environment}"
+      CodeUri:      .
+      Handler:      lambda_handler.handler
+      Description:  OpsCanvas multi-agent incident response API
+
+      Environment:
+        Variables:
+          ANTHROPIC_API_KEY:  !Ref AnthropicApiKey
+          TAVILY_API_KEY:     !Ref TavilyApiKey
+          UPSTASH_REDIS_URL:  !Ref UpstashRedisUrl
+          UPSTASH_REDIS_TOKEN: !Ref UpstashRedisToken
+          SLACK_WEBHOOK_URL:  !Ref SlackWebhookUrl
+          SOURCIQ_API_URL:    !Ref SourceciqApiUrl
+          GOOGLE_CLIENT_ID:   !Ref GoogleClientId
+          ALLOWED_ORIGINS:    !Ref AllowedOrigins
+          APP_ENV:            !Ref Environment
+
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId:  !Ref OpsCanvasHttpApi
+            Path:   /{proxy+}
+            Method: ANY
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId:  !Ref OpsCanvasHttpApi
+            Path:   /health
+            Method: GET
+
+      Policies:
+        - AWSLambdaBasicExecutionRole
+
+  # ── API Gateway ───────────────────────────────────────────────────
+  OpsCanvasHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:  !Split [",", !Ref AllowedOrigins]
+        AllowMethods:  [GET, POST, OPTIONS]
+        AllowHeaders:  [Content-Type, Authorization]
+        MaxAge:        600
+
+  # ── CloudWatch Log Group ──────────────────────────────────────────
+  OpsCanvasLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:    !Sub "/aws/lambda/opscanvas-api-${Environment}"
+      RetentionInDays: 14
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:          !Sub "opscanvas-${Environment}-errors"
+      MetricName:         Errors
+      Namespace:          AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OpsCanvasApi
+      Statistic:          Sum
+      Period:             300
+      EvaluationPeriods:  1
+      Threshold:          5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData:   notBreaching
+
+  LatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:          !Sub "opscanvas-${Environment}-latency"
+      MetricName:         Duration
+      Namespace:          AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OpsCanvasApi
+      ExtendedStatistic:  p95
+      Period:             300
+      EvaluationPeriods:  2
+      Threshold:          25000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData:   notBreaching
+
+Outputs:
+  ApiEndpoint:
+    Description: OpsCanvas API Gateway endpoint
+    Value: !Sub 'https://${OpsCanvasHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub 'OpsCanvasApiEndpoint-${Environment}'
+
+  LambdaArn:
+    Value: !GetAtt OpsCanvasApi.Arn

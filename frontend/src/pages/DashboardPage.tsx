@@ -238,10 +238,11 @@ export default function DashboardPage() {
       setPollSeed(null);
       setAppStatus({ type: "polling", run_id: res.run_id });
     } catch (err) {
-      setAppStatus({
-        type:    "failed",
-        message: err instanceof ApiError ? err.message : "Submission failed",
-      });
+      const message =
+        err instanceof ApiError ? err.message :
+        err instanceof Error      ? err.message :
+        "Submission failed";
+      setAppStatus({ type: "failed", message });
     }
   }, [credential]);
 
