@@ -52,7 +52,7 @@ jobs:
           cache-dependency-path: backend/requirements.txt
 
       - name: Install dependencies
-        run: pip install -r backend/requirements.txt pytest pytest-asyncio
+        run: pip install -r backend/requirements.txt -r requirements-dev.txt
 
       - name: Lint — ruff check
         run: cd backend && python -m ruff check . --output-format=github
@@ -115,26 +115,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      contents: read
       security-events: write
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
-          scan-ref:  .
-          severity:  CRITICAL,HIGH
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          limit-severities-for-sarif: true
+          ignore-unfixed: true
           exit-code: 0
-          format:    sarif
-          output:    trivy.sarif
+          format: sarif
+          output: trivy-results.sarif
 
       - name: Upload SARIF
-        uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        if: hashFiles('trivy-results.sarif') != ''
         with:
-          sarif_file: trivy.sarif
+          sarif_file: trivy-results.sarif
 
   ci-gate:
     name: "CI passed"
