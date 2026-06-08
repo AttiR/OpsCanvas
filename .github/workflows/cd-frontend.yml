@@ -8,6 +8,7 @@
 #   VERCEL_PROJECT_ID         From .vercel/project.json
 #   VITE_GOOGLE_CLIENT_ID     ...apps.googleusercontent.com
 #   VITE_API_BASE_URL         https://your-lambda.execute-api.eu-north-1.amazonaws.com/prod
+#   FRONTEND_PRODUCTION_URL   https://opscanvas-pi.vercel.app (optional — used for smoke test)
 # =================================================================
 
 name: CD — Frontend
@@ -78,20 +79,36 @@ jobs:
         working-directory: frontend
 
       - name: Smoke test frontend
+        env:
+          DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+          PROD_URL:   ${{ secrets.FRONTEND_PRODUCTION_URL }}
         run: |
-          URL="${{ steps.deploy.outputs.url }}"
-          STATUS=$(curl -so /dev/null -w "%{http_code}" "$URL")
-          if [ "$STATUS" != "200" ]; then
-            echo "Frontend returned $STATUS — expected 200"
-            exit 1
-          fi
-          echo "Frontend smoke test passed: HTTP $STATUS"
+          # vercel deploy returns a per-deployment URL (e.g. opscanvas-abc123-….vercel.app).
+          # With Deployment Protection enabled, that URL returns 401 for unauthenticated CI.
+          # Test the public production alias instead.
+          URL="${PROD_URL:-https://opscanvas-pi.vercel.app}"
+          echo "Deployment URL: $DEPLOY_URL"
+          echo "Smoke testing production alias: $URL"
+          for i in $(seq 1 6); do
+            STATUS=$(curl -so /dev/null -w "%{http_code}" "$URL")
+            if [ "$STATUS" = "200" ]; then
+              echo "Frontend smoke test passed: HTTP $STATUS"
+              exit 0
+            fi
+            echo "  Attempt $i/6 — got $STATUS, waiting 10s..."
+            sleep 10
+          done
+          echo "Frontend returned $STATUS — expected 200"
+          exit 1
 
       - name: Summary
         if: success()
+        env:
+          PROD_URL: ${{ secrets.FRONTEND_PRODUCTION_URL }}
         run: |
           echo "================================================"
           echo "  OpsCanvas frontend deployed"
-          echo "  URL: ${{ steps.deploy.outputs.url }}"
+          echo "  Alias: ${PROD_URL:-https://opscanvas-pi.vercel.app}"
+          echo "  Deploy: ${{ steps.deploy.outputs.url }}"
           echo "  SHA: ${{ github.sha }}"
           echo "================================================"
