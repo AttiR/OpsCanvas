@@ -12,6 +12,12 @@ import ApprovalPanel from "../components/ApprovalPanel";
 import type { AppStatus, Decision, ExampleAlert, IncidentRun } from "../types/api";
 import { EXAMPLE_ALERTS } from "../types/api";
 
+interface QuotaInfo {
+  runs_used:      number;
+  runs_remaining: number;
+  runs_limit:     number;
+}
+
 function Spinner({ size = 14 }: { size?: number }) {
   return (
     <svg
@@ -31,9 +37,11 @@ function Spinner({ size = 14 }: { size?: number }) {
 function AlertInputForm({
   onSubmit,
   loading,
+  disabled,
 }: {
   onSubmit: (payload: Record<string, unknown>) => void;
   loading:  boolean;
+  disabled?: boolean;
 }) {
   const [mode, setMode]         = useState<"example" | "json">("example");
   const [selected, setSelected] = useState<ExampleAlert>(EXAMPLE_ALERTS[0]);
@@ -118,7 +126,7 @@ function AlertInputForm({
 
       <button
         onClick={handleSubmit}
-        disabled={loading || (mode === "json" && !jsonRaw.trim())}
+        disabled={disabled || loading || (mode === "json" && !jsonRaw.trim())}
         className="w-full px-4 py-3 rounded-xl bg-brand hover:bg-brand-hover text-white text-sm font-semibold active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-150 shadow-xs flex items-center justify-center gap-2"
       >
         {loading && <Spinner size={13} />}
@@ -169,17 +177,56 @@ function CompletedCard({ run }: { run: IncidentRun }) {
   );
 }
 
+function QuotaBadge({ quota }: { quota: QuotaInfo }) {
+  const cls =
+    quota.runs_remaining === 0
+      ? "bg-p1-bg border-p1-border text-p1-text"
+      : quota.runs_remaining === 1
+        ? "bg-p2-bg border-p2-border text-p2-text"
+        : "bg-surface border-edge text-ink-secondary";
+
+  const dotCls =
+    quota.runs_remaining === 0 ? "bg-p1-dot"
+    : quota.runs_remaining === 1 ? "bg-p2-dot"
+    : "bg-agent-complete";
+
+  const label =
+    quota.runs_remaining === 0
+      ? "No runs remaining"
+      : `${quota.runs_remaining} run${quota.runs_remaining !== 1 ? "s" : ""} remaining`;
+
+  return (
+    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors ${cls}`}>
+      <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${dotCls}`} />
+      {label}
+    </div>
+  );
+}
+
 export default function DashboardPage() {
   const { credential, user, signOut } = useAuth();
   const [appStatus, setAppStatus]     = useState<AppStatus>({ type: "idle" });
   const [pollSeed, setPollSeed]       = useState<IncidentRun | null>(null);
+  const [quota, setQuota]             = useState<QuotaInfo | null>(null);
+
+  const refreshQuota = useCallback(() => {
+    if (!credential) return;
+    api.getQuota(credential).then(setQuota).catch(() => null);
+  }, [credential]);
+
+  useEffect(() => {
+    refreshQuota();
+  }, [refreshQuota]);
 
   const runId =
     appStatus.type === "polling"   ? appStatus.run_id :
     appStatus.type === "reviewing" ? appStatus.run_id :
     null;
 
-  const shouldPoll = appStatus.type === "polling" || appStatus.type === "submitting";
+  const shouldPoll =
+    appStatus.type === "polling" ||
+    appStatus.type === "submitting" ||
+    appStatus.type === "reviewing";
 
   const { run } = usePollIncident(runId, credential, pollSeed, shouldPoll);
 
@@ -197,12 +244,17 @@ export default function DashboardPage() {
 
     if (appStatus.type !== "polling") return;
     if (run.status === "awaiting_review" && !run.human_decision) {
-      // Only block stale revert during approve→action; reject must return here
       if (appStatus.pendingDecision === "approved") return;
+      // Wait for synthesiser retry — stale poll data still has retry_count from before reject
+      if (
+        appStatus.pendingDecision === "rejected" &&
+        appStatus.minRetryAfterReject != null &&
+        run.retry_count < appStatus.minRetryAfterReject
+      ) return;
       setPollSeed(null);
       setAppStatus({ type: "awaiting_review", run });
     }
-  }, [run, appStatus, pollSeed]);
+  }, [run, appStatus]);
 
   const currentRun =
     appStatus.type === "awaiting_review" ? appStatus.run :
@@ -237,6 +289,7 @@ export default function DashboardPage() {
       );
       setPollSeed(null);
       setAppStatus({ type: "polling", run_id: res.run_id });
+      refreshQuota();
     } catch (err) {
       const message =
         err instanceof ApiError ? err.message :
@@ -244,7 +297,7 @@ export default function DashboardPage() {
         "Submission failed";
       setAppStatus({ type: "failed", message });
     }
-  }, [credential]);
+  }, [credential, refreshQuota]);
 
   const handleApprove = useCallback(async () => {
     if (!credential || appStatus.type !== "awaiting_review") return;
@@ -275,7 +328,12 @@ export default function DashboardPage() {
         run_id, { decision: "rejected", feedback }, credential,
       );
       setPollSeed(updated);
-      setAppStatus({ type: "polling", run_id, pendingDecision: "rejected" });
+      setAppStatus({
+        type:                "polling",
+        run_id,
+        pendingDecision:     "rejected",
+        minRetryAfterReject: updated.retry_count,
+      });
     } catch (err) {
       setAppStatus({
         type:    "failed",
@@ -286,6 +344,7 @@ export default function DashboardPage() {
 
   const isLoading = appStatus.type === "submitting" || appStatus.type === "reviewing";
   const initial   = (user?.name ?? user?.email ?? "?")[0].toUpperCase();
+  const quotaExhausted = quota !== null && quota.runs_remaining === 0;
 
   return (
     <div className="flex h-screen bg-surface overflow-hidden">
@@ -359,6 +418,8 @@ export default function DashboardPage() {
             </div>
           )}
 
+          {quota !== null && <QuotaBadge quota={quota} />}
+
           {(appStatus.type === "completed" || appStatus.type === "failed") && (
             <button
               onClick={() => { setPollSeed(null); setAppStatus({ type: "idle" }); }}
@@ -383,7 +444,19 @@ export default function DashboardPage() {
                     and drafts an incident summary. You review before any action executes.
                   </p>
                 </div>
-                <AlertInputForm onSubmit={handleSubmit} loading={isLoading} />
+                {quotaExhausted && (
+                  <div className="card p-4 mb-4 border-p1-border bg-p1-bg animate-fade-in">
+                    <p className="text-sm font-semibold text-p1-text mb-1">Run limit reached</p>
+                    <p className="text-xs text-ink-secondary">
+                      You have used all {quota?.runs_limit ?? 3} incident runs for this account.
+                    </p>
+                  </div>
+                )}
+                <AlertInputForm
+                  onSubmit={handleSubmit}
+                  loading={isLoading}
+                  disabled={quotaExhausted}
+                />
               </div>
             )}
 
