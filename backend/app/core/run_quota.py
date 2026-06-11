@@ -1,17 +1,17 @@
 """
 OpsCanvas — Run Quota
 =======================
-Enforces 3 lifetime incident runs per Google account.
+Enforces 5 lifetime incident runs per Google account.
 
-Why 3 runs:
+Why 5 runs:
     OpsCanvas is a portfolio demonstration. Unlimited runs would
-    exhaust API credits and Redis storage. 3 runs is enough for
-    a recruiter or client to experience the full pipeline twice
-    (once rejecting, once approving) plus one spare.
+    exhaust API credits and Redis storage. 5 runs is enough for
+    a recruiter or client to experience the full pipeline several
+    times without blocking legitimate evaluation.
 
 Implementation:
     Key:   opscanvas:quota:{google_sub}
-    Value: integer run count (0, 1, 2, 3)
+    Value: integer run count (0–5)
     TTL:   none — lifetime means lifetime
 
 Atomic enforcement:
@@ -34,7 +34,7 @@ from fastapi import HTTPException, status
 
 logger = logging.getLogger(__name__)
 
-MAX_RUNS = 3
+MAX_RUNS = 5
 QUOTA_KEY_PREFIX = "opscanvas:quota:"
 
 
@@ -56,7 +56,7 @@ def get_run_count(google_sub: str) -> int:
         google_sub: Google account subject identifier
 
     Returns:
-        Current run count (0-3). Returns 0 on Redis error.
+        Current run count (0–MAX_RUNS). Returns 0 on Redis error.
     """
     key = f"{QUOTA_KEY_PREFIX}{google_sub}"
     try:
@@ -77,7 +77,7 @@ def check_and_increment(google_sub: str, email: str) -> int:
         email:      User email for logging
 
     Returns:
-        New run count after increment (1, 2, or 3)
+        New run count after increment (1 through MAX_RUNS)
 
     Raises:
         HTTPException 429 if quota exceeded

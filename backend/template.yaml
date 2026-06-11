@@ -9,7 +9,7 @@ Description: >
 
 Globals:
   Function:
-    Timeout:     30
+    Timeout:     120
     MemorySize:  512
     Runtime:     python3.12
     Architectures: [x86_64]
@@ -94,6 +94,12 @@ Resources:
 
       Policies:
         - AWSLambdaBasicExecutionRole
+        # Self-invoke for async pipeline — ARN built from name to avoid
+        # circular dependency (!Ref OpsCanvasApi on its own role).
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:opscanvas-api-${Environment}'
 
   # ── API Gateway ───────────────────────────────────────────────────
   OpsCanvasHttpApi:

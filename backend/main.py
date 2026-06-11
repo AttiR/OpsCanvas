@@ -10,7 +10,7 @@ Endpoints (Day 2):
 
 Auth:
     Google id_token verified server-side on every request.
-    3 lifetime runs per account (same pattern as Sourciq).
+    5 lifetime runs per account (same pattern as Sourciq).
 
 Rate limiting:
     10 requests/minute per IP via slowapi.

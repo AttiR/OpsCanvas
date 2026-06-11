@@ -29,6 +29,24 @@
 
 ---
 
+## Demo
+
+> **3 free runs included.** Sign in with Google and submit any of the example alerts — no setup required.
+
+📹 **[Watch the 3-minute walkthrough →](https://www.loom.com/share/e59a9b88e15341f1978a5ee1bd65a853)**
+
+The video covers the complete pipeline end-to-end:
+
+1. **Sign in** with Google → dashboard loads with AgentTimeline in idle state
+2. **Submit** a P1 "Payment service down" alert → pipeline starts
+3. **Watch** Triage → Researcher → Synthesiser execute in sequence (~10s total)
+4. **Review** the ApprovalPanel — severity badge, incident summary, proposed actions, draft Slack message
+5. **Reject** with feedback: *"Actions too generic — add kubectl commands"* → Synthesiser rewrites
+6. **Approve** the revised summary → Action agent posts Block Kit message to Slack
+7. **Slack** — formatted notification with severity colour, cited runbook, actions, and "Human-approved ✓"
+
+---
+
 ## The problem this solves
 
 Incident response has a context-gathering problem, not a decision-making problem.

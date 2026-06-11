@@ -43,11 +43,18 @@ class TestRunQuota:
             result = check_and_increment("sub-123", "user@test.com")
         assert result == 3
 
-    def test_fourth_run_raises_429(self):
-        from app.core.run_quota import check_and_increment
+    def test_fifth_run_allowed(self):
+        from app.core.run_quota import check_and_increment, MAX_RUNS
+        with patch("app.core.run_quota._get_client") as mock_get:
+            mock_get.return_value = self._mock_redis(incr_return=MAX_RUNS)
+            result = check_and_increment("sub-123", "user@test.com")
+        assert result == MAX_RUNS
+
+    def test_sixth_run_raises_429(self):
+        from app.core.run_quota import check_and_increment, MAX_RUNS
         from fastapi import HTTPException
         with patch("app.core.run_quota._get_client") as mock_get:
-            mock_client = self._mock_redis(incr_return=4)
+            mock_client = self._mock_redis(incr_return=MAX_RUNS + 1)
             mock_get.return_value = mock_client
             with pytest.raises(HTTPException) as exc_info:
                 check_and_increment("sub-123", "user@test.com")
@@ -107,9 +114,9 @@ class TestRunQuota:
             result = check_and_increment("sub-123", "user@test.com")
         assert result == 1
 
-    def test_max_runs_constant_is_three(self):
+    def test_max_runs_constant_is_five(self):
         from app.core.run_quota import MAX_RUNS
-        assert MAX_RUNS == 3
+        assert MAX_RUNS == 5
 
 
 class TestQuotaAPIContracts:
@@ -117,21 +124,23 @@ class TestQuotaAPIContracts:
 
     def test_submit_response_has_quota_fields(self):
         from app.api.incidents import SubmitAlertResponse
+        from app.core.run_quota import MAX_RUNS
         resp = SubmitAlertResponse(
             run_id         = "test-123",
             runs_used      = 1,
-            runs_remaining = 2,
-            message        = "Run started. 2 runs remaining.",
+            runs_remaining = MAX_RUNS - 1,
+            message        = f"Run started. {MAX_RUNS - 1} runs remaining.",
         )
         assert resp.runs_used      == 1
-        assert resp.runs_remaining == 2
-        assert resp.runs_limit     == 3
+        assert resp.runs_remaining == MAX_RUNS - 1
+        assert resp.runs_limit     == MAX_RUNS
 
     def test_quota_response_model(self):
         from app.api.incidents import QuotaResponse
+        from app.core.run_quota import MAX_RUNS
         resp = QuotaResponse(
             runs_used      = 2,
-            runs_remaining = 1,
+            runs_remaining = MAX_RUNS - 2,
             email          = "user@test.com",
         )
-        assert resp.runs_limit == 3
+        assert resp.runs_limit == MAX_RUNS
