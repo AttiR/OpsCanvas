@@ -364,6 +364,7 @@ export default function DashboardPage() {
         <div className="flex-1 overflow-y-auto scrollbar-none px-3 py-4">
           <AgentTimeline
             status={timelineStatus}
+            pipelinePhase={currentRun?.pipeline_phase ?? null}
             severity={currentRun?.severity ?? null}
             humanDecision={timelineDecision}
             slackPosted={currentRun?.slack_posted}
@@ -448,7 +449,7 @@ export default function DashboardPage() {
                   <div className="card p-4 mb-4 border-p1-border bg-p1-bg animate-fade-in">
                     <p className="text-sm font-semibold text-p1-text mb-1">Run limit reached</p>
                     <p className="text-xs text-ink-secondary">
-                      You have used all {quota?.runs_limit ?? 3} incident runs for this account.
+                      You have used all {quota?.runs_limit ?? 5} incident runs for this account.
                     </p>
                   </div>
                 )}

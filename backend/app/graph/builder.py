@@ -35,6 +35,55 @@ from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
 
+NEXT_PIPELINE_PHASE = {
+    "triage": "researcher",
+    "researcher": "synthesiser",
+    "synthesiser": "human_review",
+}
+
+
+def _persist_pipeline_progress(
+    run_id: str,
+    state: IncidentState,
+    phase: str,
+    updates: dict | None = None,
+) -> None:
+    """Write agent progress to Redis so polling clients see the active phase."""
+    existing = load_state(run_id) or {}
+    current = {**existing, **dict(state)}
+    if updates:
+        current.update(updates)
+
+    if existing.get("_status") == "awaiting_review":
+        return
+
+    current["_pipeline_phase"] = phase
+    if current.get("severity") == "P4":
+        current["_status"] = "completed"
+    elif existing.get("_status") != "awaiting_review":
+        current["_status"] = "running"
+    save_state(run_id, current)
+
+
+def _with_checkpoint(phase: str, fn):
+    """Wrap a graph node to checkpoint phase before and after execution."""
+
+    def wrapped(state: IncidentState) -> dict:
+        run_id = state["run_id"]
+        _persist_pipeline_progress(run_id, state, phase)
+
+        updates = fn(state)
+
+        saved = load_state(run_id) or {}
+        if saved.get("_status") in ("awaiting_review", "completed"):
+            return updates
+
+        next_phase = NEXT_PIPELINE_PHASE.get(phase, phase)
+        _persist_pipeline_progress(run_id, state, next_phase, updates)
+        return updates
+
+    return wrapped
+
 
 # ── Human review node — real interrupt ───────────────────────────
 
@@ -128,12 +177,12 @@ def build_graph():
     """
     graph = StateGraph(IncidentState)
 
-    # Nodes
-    graph.add_node("triage", run_triage)
-    graph.add_node("researcher", run_researcher)
-    graph.add_node("synthesiser", run_synthesiser)
-    graph.add_node("human_review", run_human_review)
-    graph.add_node("action", run_action)
+    # Nodes — checkpoints persist phase to Redis for production polling
+    graph.add_node("triage", _with_checkpoint("triage", run_triage))
+    graph.add_node("researcher", _with_checkpoint("researcher", run_researcher))
+    graph.add_node("synthesiser", _with_checkpoint("synthesiser", run_synthesiser))
+    graph.add_node("human_review", _with_checkpoint("human_review", run_human_review))
+    graph.add_node("action", _with_checkpoint("action", run_action))
 
     # Entry
     graph.add_edge(START, "triage")

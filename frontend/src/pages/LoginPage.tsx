@@ -183,7 +183,7 @@ export default function LoginPage() {
             Sign in
           </h2>
           <p className="text-sm text-ink-secondary mb-8">
-            3 incident runs included. No card required.
+            5 incident runs included. No card required.
           </p>
 
           {/* Google button */}
