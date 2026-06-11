@@ -53,12 +53,18 @@ export function usePollIncident(
     }
 
     activeRef.current = true;
-    setState(s => ({
-      // Keep existing run if same incident — avoids timeline flicker
-      run:     s.run?.run_id === run_id ? s.run : null,
-      error:   null,
-      polling: true,
-    }));
+    setState(s => {
+      const cached = s.run?.run_id === run_id ? s.run : null;
+      // After reject, drop a stale awaiting_review snapshot so we don't flash the old summary
+      const run =
+        cached &&
+        seedRun?.run_id === run_id &&
+        seedRun.status === "running" &&
+        cached.status === "awaiting_review"
+          ? seedRun
+          : cached;
+      return { run, error: null, polling: true };
+    });
 
     const poll = async () => {
       if (!activeRef.current) return;
@@ -81,7 +87,7 @@ export function usePollIncident(
     timerRef.current = setInterval(poll, POLL_INTERVAL_MS);
 
     return () => stopPolling();
-  }, [run_id, credential, stopPolling, enabled]);
+  }, [run_id, credential, stopPolling, enabled, seedRun]);
 
   return { ...state, stopPolling };
 }

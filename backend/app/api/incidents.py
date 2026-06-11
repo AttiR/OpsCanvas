@@ -1,35 +1,12 @@
 """
-OpsCanvas — Incidents API Router
-====================================
-Three endpoints covering the full incident lifecycle.
-
-POST /api/incidents
-    Submit an alert. Starts the LangGraph run. Returns immediately
-    with run_id — the graph runs asynchronously. Client polls
-    GET /incidents/:id to check status.
-
-GET /api/incidents/:run_id
-    Returns current state of an incident run.
-    Status values:
-        running     — graph executing (triage/research/synthesis)
-        awaiting_review — graph paused at human_review interrupt
-        completed   — graph finished (approved + action executed)
-        failed      — max retries exceeded or unexpected error
-
-POST /api/incidents/:run_id/review
-    Submit human decision (approved/rejected + optional feedback).
-    Resumes the paused LangGraph graph.
-
-Background execution:
-    POST /incidents starts the graph in a background thread.
-    Lambda has a 30s timeout — the full pipeline (triage + research +
-    synthesis) takes ~5-8s. The interrupt pauses before that limit.
-    For production scale, use SQS + separate Lambda for execution.
-
-Auth:
-    All endpoints require Google id_token in Authorization header.
-    Validated via verify_google_token() on every request.
-    3 lifetime runs per account enforced atomically.
+OpsCanvas — Incidents API Router (Day 5 update)
+==================================================
+Changes from Day 4:
+  - 3 lifetime runs per Google account enforced via Redis quota
+  - GET /api/incidents returns quota info
+  - POST /api/incidents returns runs_remaining in response
+  - GET /api/quota — check remaining runs without submitting
+  - 429 response with clear message when quota exceeded
 """
 
 import logging
@@ -37,17 +14,18 @@ import threading
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.core.redis_store import load_state, save_state, list_pending_runs
+from app.core.run_quota import check_and_increment, get_remaining, MAX_RUNS
 from app.graph.builder import build_graph, create_initial_state
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter()
 bearer = HTTPBearer()
+
 
 # ── Auth ──────────────────────────────────────────────────────────
 
@@ -55,30 +33,15 @@ bearer = HTTPBearer()
 def verify_token(
     credentials: HTTPAuthorizationCredentials = Depends(bearer),
 ) -> dict:
-    """
-    Verify Google id_token.
-    DEV BYPASS: pass 'dev-bypass' as token to skip verification locally.
-    TODO: remove dev-bypass before Day 4 production deploy.
-    """
+    """Verify Google id_token. Returns user info dict."""
     import os
-
-    token = credentials.credentials
-
-    # Dev bypass — local testing only, never reaches production
-    if token == "dev-bypass" and os.environ.get("APP_ENV") != "prod":
-        return {"email": "dev@test.com", "sub": "dev-user-123"}
-
     from google.oauth2 import id_token
     from google.auth.transport.requests import Request as GoogleRequest
     import requests as req
 
-    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip('"')
-    if not client_id:
-        logger.error("GOOGLE_CLIENT_ID not set — cannot verify tokens")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server misconfigured: GOOGLE_CLIENT_ID missing",
-        )
+    token = credentials.credentials
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "")
+
     try:
         info = id_token.verify_oauth2_token(
             token,
@@ -90,7 +53,7 @@ def verify_token(
         logger.warning("Token verification failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid or expired token: {exc}",
+            detail="Invalid or expired token",
         )
 
 
@@ -99,49 +62,22 @@ def verify_token(
 
 class SubmitAlertRequest(BaseModel):
     alert_source: Literal["cloudwatch", "pagerduty", "manual"] = "manual"
-    alert_payload: dict = Field(
-        description="Raw alert JSON from CloudWatch, PagerDuty, or manual input"
-    )
-    alert_id: str | None = Field(
-        default=None, description="Optional external alert ID for deduplication"
-    )
-
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "alert_source": "cloudwatch",
-                "alert_payload": {
-                    "AlarmName": "HighErrorRate-PaymentService",
-                    "AlarmDescription": "Error rate > 5% for 5 minutes",
-                    "NewStateValue": "ALARM",
-                    "Region": "eu-north-1",
-                },
-            }
-        }
-    }
+    alert_payload: dict = Field(description="Raw alert JSON")
+    alert_id: str | None = None
 
 
 class SubmitAlertResponse(BaseModel):
     run_id: str
     status: str = "running"
-    message: str = "Incident run started. Poll GET /incidents/{run_id} for status."
+    runs_used: int
+    runs_remaining: int
+    runs_limit: int = MAX_RUNS
+    message: str
 
 
 class ReviewRequest(BaseModel):
     decision: Literal["approved", "rejected"]
-    feedback: str | None = Field(
-        default=None,
-        description="Required when decision is 'rejected'. Explains what to change.",
-    )
-
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "decision": "rejected",
-                "feedback": "The proposed actions are too vague. Please be more specific about which pods to check.",
-            }
-        }
-    }
+    feedback: str | None = None
 
 
 class IncidentRunResponse(BaseModel):
@@ -157,7 +93,14 @@ class IncidentRunResponse(BaseModel):
     slack_posted: bool
 
 
-# ── Background graph execution ────────────────────────────────────
+class QuotaResponse(BaseModel):
+    runs_used: int
+    runs_remaining: int
+    runs_limit: int = MAX_RUNS
+    email: str
+
+
+# ── Background execution ──────────────────────────────────────────
 
 
 def _run_graph_background(run_id: str, state: dict) -> None:
@@ -166,7 +109,7 @@ def _run_graph_background(run_id: str, state: dict) -> None:
         graph = build_graph()
         graph.invoke(dict(state))
 
-        # human_review node saves awaiting_review to Redis — do not overwrite
+        # human_review saves awaiting_review to Redis — do not overwrite
         saved = load_state(run_id)
         if saved and saved.get("human_decision") == "approved":
             logger.info("Graph done — already approved run_id=%s", run_id)
@@ -198,7 +141,6 @@ def _run_synthesiser_retry_background(run_id: str, state: dict) -> None:
 
         current = load_state(run_id) or dict(state)
 
-        # Do not clobber an approval that already completed
         if current.get("_status") == "completed":
             logger.info("Retry skipped — already completed run_id=%s", run_id)
             return
@@ -207,10 +149,44 @@ def _run_synthesiser_retry_background(run_id: str, state: dict) -> None:
             return
 
         current.update(run_synthesiser(current))
-        run_human_review(current)  # saves awaiting_review to Redis
+        save_state(run_id, current)
+        run_human_review(current)
         logger.info("Synthesiser retry complete — run_id=%s", run_id)
     except Exception as exc:
         logger.error("Synthesiser retry failed — run_id=%s: %s", run_id, exc)
+        try:
+            current = load_state(run_id) or {}
+            current["_status"] = "failed"
+            current["_error"] = str(exc)
+            save_state(run_id, current)
+        except Exception:
+            pass
+
+
+def _run_action_background(run_id: str, state: dict) -> None:
+    """Run action agent directly after approval."""
+    try:
+        from app.agents.action import run_action
+
+        current = load_state(run_id) or dict(state)
+        if current.get("human_decision") != "approved":
+            logger.warning("Action skipped — not approved run_id=%s", run_id)
+            return
+
+        result = run_action(current)
+        current.update(result)
+        current["_status"] = "completed"
+        save_state(run_id, current)
+        logger.info("Action complete — run_id=%s", run_id)
+    except Exception as exc:
+        logger.error("Action failed — run_id=%s: %s", run_id, exc)
+        try:
+            current = load_state(run_id) or {}
+            current["_status"] = "failed"
+            current["_error"] = str(exc)
+            save_state(run_id, current)
+        except Exception:
+            pass
 
 
 def _get_run_status(state: dict) -> str:
@@ -235,30 +211,58 @@ def _get_run_status(state: dict) -> str:
 # ── Endpoints ─────────────────────────────────────────────────────
 
 
+@router.get(
+    "/quota",
+    response_model=QuotaResponse,
+    summary="Check remaining runs for this account",
+)
+def get_quota(user_info: dict = Depends(verify_token)) -> QuotaResponse:
+    """
+    Returns how many incident runs this account has remaining.
+    Use this to show the quota indicator in the UI before submitting.
+    """
+    sub = user_info.get("sub", "")
+    email = user_info.get("email", "unknown")
+    used = MAX_RUNS - get_remaining(sub)
+    remaining = get_remaining(sub)
+
+    return QuotaResponse(
+        runs_used=used,
+        runs_remaining=remaining,
+        email=email,
+    )
+
+
 @router.post(
     "/incidents",
     response_model=SubmitAlertResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Submit alert and start incident run",
+    summary="Submit alert — starts incident pipeline",
 )
 def submit_alert(
-    request: Request,
     body: SubmitAlertRequest,
     user_info: dict = Depends(verify_token),
 ) -> SubmitAlertResponse:
     """
-    Start a new incident run for the given alert.
-    Returns immediately with run_id. Graph runs in background.
+    Start a new incident run. Enforces 3 lifetime runs per Google account.
+    Returns 429 with clear message when quota exceeded.
     """
+    sub = user_info.get("sub", "")
+    email = user_info.get("email", "unknown")
+
+    # Enforce quota — raises 429 if exceeded
+    runs_used = check_and_increment(sub, email)
+    remaining = max(0, MAX_RUNS - runs_used)
+
     run_id = str(uuid.uuid4())
     logger.info(
-        "New incident run — run_id=%s source=%s user=%s",
+        "Incident run %d/%d — run_id=%s email=%s",
+        runs_used,
+        MAX_RUNS,
         run_id,
-        body.alert_source,
-        user_info.get("email", "unknown"),
+        email,
     )
 
-    # Build initial state
     state = create_initial_state(
         alert_payload=body.alert_payload,
         alert_source=body.alert_source,
@@ -266,12 +270,10 @@ def submit_alert(
     )
     state["run_id"] = run_id
 
-    # Save initial state so GET /incidents/:id works immediately
     initial = dict(state)
     initial["_status"] = "running"
     save_state(run_id, initial)
 
-    # Start graph in background thread
     thread = threading.Thread(
         target=_run_graph_background,
         args=(run_id, state),
@@ -279,7 +281,17 @@ def submit_alert(
     )
     thread.start()
 
-    return SubmitAlertResponse(run_id=run_id)
+    return SubmitAlertResponse(
+        run_id=run_id,
+        runs_used=runs_used,
+        runs_remaining=remaining,
+        message=(
+            f"Incident run started. "
+            f"You have {remaining} run{'s' if remaining != 1 else ''} remaining."
+            if remaining > 0
+            else "Incident run started. This was your last run."
+        ),
+    )
 
 
 @router.get(
@@ -291,17 +303,12 @@ def get_incident(
     run_id: str,
     user_info: dict = Depends(verify_token),
 ) -> IncidentRunResponse:
-    """
-    Return the current state of an incident run.
-    Poll this endpoint after POST /incidents to get results.
-    """
     state = load_state(run_id)
     if state is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Run {run_id} not found or expired (24h TTL)",
         )
-
     return IncidentRunResponse(
         run_id=run_id,
         status=_get_run_status(state),
@@ -316,16 +323,35 @@ def get_incident(
     )
 
 
-@router.post("/incidents/{run_id}/review")
+@router.post(
+    "/incidents/{run_id}/review",
+    response_model=IncidentRunResponse,
+    summary="Submit human approval or rejection",
+)
 def review_incident(
-    run_id: str, body: ReviewRequest, user_info: dict = Depends(verify_token)
-):
+    run_id: str,
+    body: ReviewRequest,
+    user_info: dict = Depends(verify_token),
+) -> IncidentRunResponse:
+    if body.decision == "rejected" and not body.feedback:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="feedback is required when decision is 'rejected'",
+        )
+
     state = load_state(run_id)
     if state is None:
-        raise HTTPException(404, f"Run {run_id} not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Run {run_id} not found or expired",
+        )
 
-    if body.decision == "rejected" and not body.feedback:
-        raise HTTPException(422, "feedback required when rejected")
+    current_status = _get_run_status(state)
+    if current_status not in ("awaiting_review", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Run {run_id} is '{current_status}' — cannot review",
+        )
 
     if body.decision == "rejected":
         state["human_feedback"] = body.feedback
@@ -334,19 +360,21 @@ def review_incident(
         state["_status"] = "running"
         save_state(run_id, state)
         thread = threading.Thread(
-            target=_run_synthesiser_retry_background, args=(run_id, state), daemon=True
+            target=_run_synthesiser_retry_background,
+            args=(run_id, state),
+            daemon=True,
         )
-        thread.start()
     else:
-        # Approved — run action agent directly
         state["human_decision"] = body.decision
         state["human_feedback"] = body.feedback
         state["_status"] = "running"
         save_state(run_id, state)
         thread = threading.Thread(
-            target=_run_action_background, args=(run_id, state), daemon=True
+            target=_run_action_background,
+            args=(run_id, state),
+            daemon=True,
         )
-        thread.start()
+    thread.start()
 
     return IncidentRunResponse(
         run_id=run_id,
@@ -362,32 +390,10 @@ def review_incident(
     )
 
 
-def _run_action_background(run_id: str, state: dict) -> None:
-    """Run action agent directly after approval."""
-    try:
-        from app.agents.action import run_action
-
-        current = load_state(run_id) or dict(state)
-        if current.get("human_decision") != "approved":
-            logger.warning("Action skipped — not approved run_id=%s", run_id)
-            return
-
-        result = run_action(current)
-        current.update(result)
-        current["_status"] = "completed"
-        save_state(run_id, current)
-        logger.info("Action complete — run_id=%s", run_id)
-    except Exception as exc:
-        logger.error("Action failed — run_id=%s: %s", run_id, exc)
-
-
 @router.get(
     "/incidents",
     summary="List all pending incident runs",
 )
-def list_incidents(
-    user_info: dict = Depends(verify_token),
-) -> dict:
-    """Return all run_ids currently in Redis (pending or active)."""
+def list_incidents(user_info: dict = Depends(verify_token)) -> dict:
     run_ids = list_pending_runs()
     return {"run_ids": run_ids, "count": len(run_ids)}

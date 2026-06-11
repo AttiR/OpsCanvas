@@ -106,7 +106,19 @@ def _build_context(state: IncidentState) -> str:
     if feedback and retry > 0:
         parts.append(f"\n## Human feedback (retry {retry}/{MAX_RETRIES})")
         parts.append(f"The previous summary was rejected. Feedback: {feedback}")
-        parts.append("Please address this feedback in the revised summary.")
+        prev = state.get("incident_summary")
+        if prev:
+            parts.append("\n## Previous summary (rejected — rewrite this)")
+            parts.append(prev)
+            prev_actions = state.get("proposed_actions") or []
+            if prev_actions:
+                parts.append("\n## Previous proposed actions (rejected)")
+                for i, action in enumerate(prev_actions, 1):
+                    parts.append(f"{i}. {action}")
+        parts.append(
+            "Rewrite the incident summary and proposed actions to directly address "
+            "the human feedback. Do not repeat the previous version verbatim."
+        )
 
     return "\n\n".join(parts)
 

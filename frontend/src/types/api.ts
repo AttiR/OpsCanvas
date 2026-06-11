@@ -50,7 +50,7 @@ export interface ListIncidentsResponse {
 export type AppStatus =
   | { type: "idle" }
   | { type: "submitting" }
-  | { type: "polling"; run_id: string; pendingDecision?: Decision }
+  | { type: "polling"; run_id: string; pendingDecision?: Decision; minRetryAfterReject?: number }
   | { type: "awaiting_review"; run: IncidentRun }
   | { type: "reviewing"; run_id: string; decision: Decision }
   | { type: "completed"; run: IncidentRun }
