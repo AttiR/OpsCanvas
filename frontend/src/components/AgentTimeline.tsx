@@ -4,10 +4,11 @@
  * Clean typography, subtle colour, maximum clarity.
  */
 
-import type { Decision, RunStatus, Severity } from "../types/api";
+import type { Decision, PipelinePhase, RunStatus, Severity } from "../types/api";
 
 interface AgentTimelineProps {
   status:         RunStatus | "idle";
+  pipelinePhase?: PipelinePhase | null;
   severity:       Severity | null;
   humanDecision?: Decision | null;
   slackPosted?:   boolean;
@@ -23,14 +24,42 @@ const NODES = [
   { id: "action",       label: "Action",        sub: "Posting to Slack…" },
 ] as const;
 
+const PHASE_ORDER: PipelinePhase[] = [
+  "triage",
+  "researcher",
+  "synthesiser",
+  "human_review",
+  "action",
+];
+
+function getStateFromPhase(
+  nodeId:        string,
+  pipelinePhase: PipelinePhase,
+  severity:      Severity | null,
+): NodeState {
+  if (severity === "P4" && nodeId !== "triage") return "skipped";
+
+  const activeIdx = PHASE_ORDER.indexOf(pipelinePhase);
+  const nodeIdx   = PHASE_ORDER.indexOf(nodeId as PipelinePhase);
+  if (nodeIdx < 0 || activeIdx < 0) return "pending";
+  if (nodeIdx < activeIdx)  return "complete";
+  if (nodeIdx === activeIdx) return "running";
+  return "pending";
+}
+
 function getState(
   nodeId:        string,
   status:        RunStatus | "idle",
   severity:      Severity | null,
   humanDecision: Decision | null | undefined,
+  pipelinePhase: PipelinePhase | null | undefined,
 ): NodeState {
   if (status === "idle") return "pending";
   if (severity === "P4" && nodeId !== "triage") return "skipped";
+
+  if (status === "running" && pipelinePhase && !humanDecision) {
+    return getStateFromPhase(nodeId, pipelinePhase, severity);
+  }
 
   switch (status) {
     case "running":
@@ -116,14 +145,14 @@ function Spinner() {
 }
 
 export default function AgentTimeline({
-  status, severity, humanDecision, slackPosted,
+  status, pipelinePhase, severity, humanDecision, slackPosted,
 }: AgentTimelineProps) {
   return (
     <div>
       <p className="label-caps mb-3">Pipeline</p>
       <div className="space-y-1.5">
         {NODES.map(node => {
-          const s = getState(node.id, status, severity, humanDecision);
+          const s = getState(node.id, status, severity, humanDecision, pipelinePhase);
           return (
             <div key={node.id}
                  className={`flex items-center gap-2.5 px-3 py-2.5

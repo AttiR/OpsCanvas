@@ -5,6 +5,12 @@ export type AlertSource = "cloudwatch" | "pagerduty" | "manual";
 export type Severity    = "P1" | "P2" | "P3" | "P4";
 export type RunStatus   = "running" | "awaiting_review" | "completed" | "failed";
 export type Decision    = "approved" | "rejected";
+export type PipelinePhase =
+  | "triage"
+  | "researcher"
+  | "synthesiser"
+  | "human_review"
+  | "action";
 
 // ── API Request types ─────────────────────────────────────────────
 
@@ -30,6 +36,7 @@ export interface SubmitAlertResponse {
 export interface IncidentRun {
   run_id:             string;
   status:             RunStatus;
+  pipeline_phase:     PipelinePhase | null;
   severity:           Severity | null;
   affected_services:  string[];
   incident_summary:   string;
