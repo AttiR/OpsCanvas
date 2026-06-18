@@ -192,11 +192,14 @@ function QuotaBadge({ quota }: { quota: QuotaInfo }) {
 
   const label =
     quota.runs_remaining === 0
-      ? "No runs remaining"
-      : `${quota.runs_remaining} run${quota.runs_remaining !== 1 ? "s" : ""} remaining`;
+      ? `No runs left (${quota.runs_limit} max)`
+      : `${quota.runs_remaining} of ${quota.runs_limit} runs left`;
 
   return (
-    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors ${cls}`}>
+    <div
+      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors ${cls}`}
+      title={`${quota.runs_used ?? quota.runs_limit - quota.runs_remaining} used · ${quota.runs_limit} lifetime limit`}
+    >
       <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${dotCls}`} />
       {label}
     </div>
@@ -208,10 +211,26 @@ export default function DashboardPage() {
   const [appStatus, setAppStatus]     = useState<AppStatus>({ type: "idle" });
   const [pollSeed, setPollSeed]       = useState<IncidentRun | null>(null);
   const [quota, setQuota]             = useState<QuotaInfo | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState(false);
+  const [quotaError, setQuotaError]     = useState(false);
 
   const refreshQuota = useCallback(() => {
     if (!credential) return;
-    api.getQuota(credential).then(setQuota).catch(() => null);
+    setQuotaLoading(true);
+    setQuotaError(false);
+    api.getQuota(credential)
+      .then((data) => {
+        setQuota({
+          runs_used:      data.runs_used,
+          runs_remaining: data.runs_remaining,
+          runs_limit:     data.runs_limit,
+        });
+      })
+      .catch(() => {
+        setQuota(null);
+        setQuotaError(true);
+      })
+      .finally(() => setQuotaLoading(false));
   }, [credential]);
 
   useEffect(() => {
@@ -419,7 +438,18 @@ export default function DashboardPage() {
             </div>
           )}
 
-          {quota !== null && <QuotaBadge quota={quota} />}
+          {quotaLoading && (
+            <span className="text-xs text-ink-tertiary">Loading quota…</span>
+          )}
+          {!quotaLoading && quota !== null && <QuotaBadge quota={quota} />}
+          {!quotaLoading && quota === null && quotaError && (
+            <span
+              className="text-xs text-p1-text border border-p1-border bg-p1-bg px-2 py-1 rounded-full"
+              title="Could not reach GET /api/quota — redeploy backend or check API URL"
+            >
+              Quota unavailable
+            </span>
+          )}
 
           {(appStatus.type === "completed" || appStatus.type === "failed") && (
             <button

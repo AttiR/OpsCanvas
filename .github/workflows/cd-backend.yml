@@ -19,7 +19,8 @@
 #   SLACK_WEBHOOK_URL         https://hooks.slack.com/services/...
 #   SOURCIQ_API_URL           https://pqgvdsz0wc.execute-api.eu-north-1.amazonaws.com/prod
 #   GOOGLE_CLIENT_ID          ...apps.googleusercontent.com
-#   ALLOWED_ORIGINS           https://your-opscanvas.vercel.app
+#   ALLOWED_ORIGINS           https://opscanvas-pi.vercel.app
+#   QUOTA_OVERRIDE_EMAIL      you@gmail.com:20  (optional — owner/demo quota boost)
 # =================================================================
 
 name: CD — Backend
@@ -87,7 +88,9 @@ jobs:
               SlackWebhookUrl="${{ secrets.SLACK_WEBHOOK_URL }}" \
               SourceciqApiUrl="${{ secrets.SOURCIQ_API_URL }}" \
               GoogleClientId="${{ secrets.GOOGLE_CLIENT_ID }}" \
-              AllowedOrigins="${{ secrets.ALLOWED_ORIGINS }}"
+              AllowedOrigins="${{ secrets.ALLOWED_ORIGINS }}" \
+              AccountRunLimit="5" \
+              QuotaOverrideEmail="${{ secrets.QUOTA_OVERRIDE_EMAIL }}"
 
       - name: Get Lambda URL from CloudFormation
         id: get-url

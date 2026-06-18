@@ -71,11 +71,16 @@ cat << 'GUIDE'
 ── Lambda CORS ───────────────────────────────────────────────
 
   ALLOWED_ORIGINS
-    https://your-opscanvas.vercel.app
-    Set after first Vercel deploy
+    https://opscanvas-pi.vercel.app
+    Production frontend (Vercel)
+
+  QUOTA_OVERRIDE_EMAIL  (optional)
+    you@gmail.com:20
+    Raises lifetime run cap for one Google account in production Lambda.
+    Must match the email on the id_token exactly (lowercase). Not in git.
 
 ================================================================
- Total: 15 secrets. Zero stored in repository.
+ Total: 16 secrets (15 required + 1 optional quota override).
 ================================================================
 
 Security:

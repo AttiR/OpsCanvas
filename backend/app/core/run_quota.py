@@ -44,6 +44,14 @@ def _parse_quota_override() -> tuple[str, int] | None:
     return email, limit
 
 
+_override_boot = _parse_quota_override()
+if _override_boot:
+    logger.info(
+        "QUOTA_OVERRIDE_EMAIL active — limit %d for matching account",
+        _override_boot[1],
+    )
+
+
 def get_run_limit(email: str | None = None) -> int:
     """Return max runs for this account (default ACCOUNT_RUN_LIMIT)."""
     if email:

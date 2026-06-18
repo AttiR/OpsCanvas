@@ -82,8 +82,8 @@ Use this before calling the system production-ready. **Merge gate** vs **quality
 |-------|-------------------|
 | Checkpoint pause | Graph pauses before `action`; Redis + LangGraph checkpoint |
 | Cold resume | Kill process at pause → new process → approve → continues |
-| Idempotent Slack | Resume never double-posts (`opscanvas:sent:{run_id}`) |
-| Approval TTL | Pending > `APPROVAL_TTL_HOURS` → `expired` |
+| Idempotent Slack | Resume never double-posts (`opscanvas:sent:{run_id}`, 24h) |
+| Approval / state TTL | Pending > `APPROVAL_TTL_HOURS` (default 10h) → `expired`; run keys ~12h (10h + 2h grace) |
 
 **Verify:** `pytest tests/test_durability.py -v` + manual kill/resume smoke.
 
