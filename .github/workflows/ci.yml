@@ -27,6 +27,10 @@ concurrency:
   group:              ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
 
   detect-changes:
@@ -36,10 +40,14 @@ jobs:
       agent: ${{ steps.filter.outputs.agent }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dorny/paths-filter@v3
         id: filter
         with:
+          # Git diff — avoids GitHub API "Resource not accessible by integration"
+          list-files: git
           filters: |
             agent:
               - 'backend/app/agents/**'
