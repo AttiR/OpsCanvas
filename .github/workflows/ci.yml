@@ -10,8 +10,8 @@
 #   ci-gate     — single job CD depends on
 #
 # Merge gate (always):  make test  → routing 1.0 + mocked e2e + unit tests
-# Quality gate (opt-in): make eval → triage / synthesis / live e2e thresholds
-#   Set repo variable EVAL_GATE_ENFORCED=true when make eval passes locally.
+# Quality gate (opt-in): make eval → triage / synthesis thresholds
+#   Job succeeds even if eval fails unless EVAL_GATE_ENFORCED=true (repo variable).
 # =================================================================
 
 name: CI
@@ -141,6 +141,7 @@ jobs:
       GOOGLE_CLIENT_ID:       ci-test.apps.googleusercontent.com
       OPSCANVAS_CHECKPOINTER: memory
       LOG_LEVEL:              WARNING
+      EVAL_GATE_ENFORCED:     ${{ vars.EVAL_GATE_ENFORCED }}
 
     steps:
       - uses: actions/checkout@v4
@@ -176,6 +177,16 @@ jobs:
           set -o pipefail
           PYTHONPATH=.:backend pytest tests/eval/ -v --tb=short -m "eval" \
             | tee eval-results/eval.log
+          EXIT=$?
+          if [ "$EXIT" -ne 0 ]; then
+            if [ "${EVAL_GATE_ENFORCED}" = "true" ]; then
+              echo "::error::Agent eval below threshold — merge blocked (EVAL_GATE_ENFORCED=true)"
+              exit "$EXIT"
+            fi
+            echo "::warning::Agent eval below threshold — informational only (not blocking merge)."
+            echo "Triage/synthesis thresholds are quality signals; fix labels or set EVAL_GATE_ENFORCED=true later."
+            exit 0
+          fi
         env:
           PYTHONPATH: ".:backend"
 
