@@ -12,3 +12,7 @@ pydantic-settings==2.14.1
 pydantic_core==2.46.4
 redis==8.0.0
 tavily-python==0.7.25
+langfuse>=2.0
+langgraph-checkpoint-redis
+tenacity            # retries + backoff (Layer 6)
+jsonschema          # alert + Slack payload validation (Layer 3)

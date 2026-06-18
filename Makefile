@@ -7,16 +7,27 @@ RUFF   = $(VENV)/ruff
 
 help:
 	@echo ""
-	@echo "  make test     — run all tests"
-	@echo "  make lint     — ruff check + format"
-	@echo "  make fmt      — auto-fix formatting"
-	@echo "  make run      — start API on port 8001"
-	@echo "  make graph    — visualise LangGraph state machine"
-	@echo "  make verify   — confirm all imports resolve"
+	@echo "  make test      — merge gate: unit + mocked agent evals (no LLM)"
+	@echo "  make eval      — LLM quality gate (needs ANTHROPIC_API_KEY)"
+	@echo "  make eval-all  — all tests under tests/eval/"
+	@echo "  make lint      — ruff check + format"
+	@echo "  make fmt       — auto-fix formatting"
+	@echo "  make run       — start API on port 8001"
+	@echo "  make graph     — visualise LangGraph state machine"
+	@echo "  make verify    — confirm all imports resolve"
+	@echo ""
+	@echo "  CI: make test blocks merge. make eval blocks merge only when"
+	@echo "      GitHub repo variable EVAL_GATE_ENFORCED=true."
 	@echo ""
 
 test:
-	$(PYTEST) tests/ -v --tb=short
+	$(PYTEST) tests/ -v --tb=short -m "not eval"
+
+eval:
+	$(PYTEST) tests/eval/ -v --tb=short -m "eval"
+
+eval-all:
+	$(PYTEST) tests/eval/ -v --tb=short
 
 lint:
 	cd backend && ../$(RUFF) check . && ../$(RUFF) format . --check

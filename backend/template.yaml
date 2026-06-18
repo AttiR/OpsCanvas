@@ -6,6 +6,8 @@ Description: >
   FastAPI app wrapped with Mangum ASGI adapter.
   LangGraph state machine: Triage → Researcher → Synthesiser
   → Human Review (Redis interrupt) → Action (Slack).
+  Layer 7: Lambda IAM is least-privilege — CloudWatch Logs + self-invoke only.
+  Outbound HTTPS to Redis (Upstash), Slack, Tavily, Anthropic, Sourciq via env secrets.
 
 Globals:
   Function:

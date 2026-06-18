@@ -23,18 +23,20 @@ Why the Synthesiser exists as a separate agent:
 
 import json
 import logging
-import os
 
-import anthropic
+from langfuse import observe
 from pydantic import ValidationError
 
 from app.agents.models import IncidentSummary
 from app.agents.parsing import parse_llm_json
+from app.core.langfuse_tracing import annotate_node
+from app.core.reliability import call_llm, max_feedback_loops
 from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
 
-MAX_RETRIES = 3
+# Backward-compatible alias for tests and docs
+MAX_RETRIES = 3  # overridden at runtime via max_feedback_loops()
 
 SYNTHESISER_SYSTEM_PROMPT = """You are an expert SRE incident communications agent.
 
@@ -104,7 +106,8 @@ def _build_context(state: IncidentState) -> str:
     feedback = state.get("human_feedback")
     retry = state.get("retry_count", 0)
     if feedback and retry > 0:
-        parts.append(f"\n## Human feedback (retry {retry}/{MAX_RETRIES})")
+        cap = max_feedback_loops()
+        parts.append(f"\n## Human feedback (retry {retry}/{cap})")
         parts.append(f"The previous summary was rejected. Feedback: {feedback}")
         prev = state.get("incident_summary")
         if prev:
@@ -123,6 +126,7 @@ def _build_context(state: IncidentState) -> str:
     return "\n\n".join(parts)
 
 
+@observe(name="synthesiser")
 def run_synthesiser(state: IncidentState) -> dict:
     """
     LangGraph node function.
@@ -134,18 +138,26 @@ def run_synthesiser(state: IncidentState) -> dict:
         dict with keys: incident_summary, proposed_actions, draft_slack_msg, retry_count
     """
     retry = state.get("retry_count", 0)
+    loop_cap = max_feedback_loops()
 
-    if retry >= MAX_RETRIES:
+    if retry >= loop_cap:
         logger.error(
-            "Max retries (%d) reached for run_id=%s — marking failed",
-            MAX_RETRIES,
+            "Max feedback loops (%d) reached for run_id=%s — escalating",
+            loop_cap,
             state["run_id"],
         )
         return {
-            "incident_summary": f"Incident summary failed after {MAX_RETRIES} attempts. Manual review required.",
+            "incident_summary": (
+                f"Incident summary failed after {loop_cap} feedback loops. "
+                "Operator escalation required."
+            ),
             "proposed_actions": ["Manually review the incident alert"],
-            "draft_slack_msg": f"{_severity_emoji(state.get('severity'))} {state.get('severity')} | Manual review required — automated summary failed",
+            "draft_slack_msg": (
+                f"{_severity_emoji(state.get('severity'))} {state.get('severity')} | "
+                "Manual review required — feedback loop cap reached"
+            ),
             "retry_count": retry,
+            "outcome": "escalated",
         }
 
     logger.info(
@@ -153,15 +165,16 @@ def run_synthesiser(state: IncidentState) -> dict:
         state["run_id"],
         retry,
     )
+    annotate_node("synthesiser", retry_count=retry)
 
     context = _build_context(state)
 
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=1024,
+    response = call_llm(
+        run_id=state["run_id"],
+        node="synthesiser",
         system=SYNTHESISER_SYSTEM_PROMPT,
         messages=[{"role": "user", "content": context}],
+        max_tokens=1024,
     )
 
     raw_text = response.content[0].text.strip()

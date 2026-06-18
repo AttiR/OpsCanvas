@@ -27,6 +27,11 @@
 
 **Live:**https://opscanvas-pi.vercel.app  &nbsp;·&nbsp; **API:** https://w0r1dagwvd.execute-api.eu-north-1.amazonaws.com
 
+**Production layers (7):** Langfuse trace per incident · agent eval gate
+(triage · routing · synthesis · e2e) blocks deploys · action-authorization
++ injection + abstain guardrails · cost per incident ($X avg, runaway breaker)
+· Redis-checkpointed durable state survives the human pause · bounded loops +
+retries + fallback model · immutable action audit with approver identity
 ---
 
 ## Demo

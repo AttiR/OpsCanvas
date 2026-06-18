@@ -34,12 +34,45 @@ import os
 from datetime import datetime, timezone
 
 import httpx
+from langfuse import observe
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
+from app.audit.action_log import record_action_audit
+from app.core.langfuse_tracing import annotate_node
+from app.core.reliability import is_transient_http_status, node_timeout_seconds
+from app.core.redis_store import is_slack_sent, mark_slack_sent
 from app.graph.state import IncidentState
+from app.guardrails.action_auth import authorize_action
+from app.guardrails.slack_output import validate_slack_payload
 
 logger = logging.getLogger(__name__)
 
-SLACK_TIMEOUT = 10  # seconds
+SLACK_TIMEOUT = 10  # seconds — capped by NODE_TIMEOUT_SECONDS at call site
+
+
+def _is_transient_slack_error(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.TimeoutException):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return is_transient_http_status(exc.response.status_code)
+    return False
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=8),
+    retry=retry_if_exception(_is_transient_slack_error),
+    reraise=True,
+)
+def _post_slack_request(webhook_url: str, payload: dict) -> None:
+    timeout = min(SLACK_TIMEOUT, int(node_timeout_seconds()))
+    with httpx.Client(timeout=timeout) as client:
+        response = client.post(
+            webhook_url,
+            content=json.dumps(payload),
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
 
 
 def _severity_color(severity: str | None) -> str:
@@ -161,15 +194,10 @@ def post_to_slack(state: IncidentState) -> bool:
         "attachments": [{"color": _severity_color(severity)}],
     }
 
-    try:
-        with httpx.Client(timeout=SLACK_TIMEOUT) as client:
-            response = client.post(
-                webhook_url,
-                content=json.dumps(payload),
-                headers={"Content-Type": "application/json"},
-            )
-            response.raise_for_status()
+    validate_slack_payload(payload)
 
+    try:
+        _post_slack_request(webhook_url, payload)
         logger.info(
             "Slack post OK — run_id=%s severity=%s",
             state.get("run_id"),
@@ -192,6 +220,7 @@ def post_to_slack(state: IncidentState) -> bool:
         return False
 
 
+@observe(name="action")
 def run_action(state: IncidentState) -> dict:
     """
     LangGraph node function — Action agent.
@@ -203,8 +232,18 @@ def run_action(state: IncidentState) -> dict:
         dict with slack_posted: bool
     """
     logger.info("Action agent starting — run_id=%s", state.get("run_id"))
+    annotate_node("action", severity=state.get("severity"))
 
+    run_id = state.get("run_id", "")
+    if is_slack_sent(run_id):
+        logger.info("Slack already sent — idempotent skip run_id=%s", run_id)
+        return {"slack_posted": True}
+
+    authorize_action(state, tool="slack")
     posted = post_to_slack(state)
+    if posted:
+        mark_slack_sent(run_id)
+        record_action_audit(state, "slack_post")
 
     logger.info(
         "Action agent complete — run_id=%s slack_posted=%s",

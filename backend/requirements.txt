@@ -16,6 +16,7 @@ pydantic-settings
 
 # State persistence
 redis
+langgraph-checkpoint-redis
 
 # Auth
 google-auth
@@ -25,3 +26,10 @@ requests
 python-dotenv
 httpx
 slowapi
+jsonschema
+
+# Layer 6 — Reliability
+tenacity
+
+# Layer 1 — Observability
+langfuse>=2.0
