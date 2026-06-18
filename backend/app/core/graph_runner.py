@@ -263,8 +263,7 @@ def execute_action(run_id: str, *, approver: str | None = None) -> None:
             final["_pipeline_phase"] = "action"
             if not final.get("slack_posted"):
                 final["_error"] = (
-                    final.get("_error")
-                    or "action_failed: slack post returned false"
+                    final.get("_error") or "action_failed: slack post returned false"
                 )
             save_state(run_id, final)
 

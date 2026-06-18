@@ -57,11 +57,11 @@ def _checkpoint_ttl_seconds() -> int | None:
 @contextmanager
 def graph_checkpointer():
     """
-    Yield a LangGraph checkpointer for one graph execution.
+      Yield a LangGraph checkpointer for one graph execution.
 
-    OPSCANVAS_CHECKPOINTER=memory forces in-memory checkpoints (local dev/tests).
-    When redis is selected but Upstash cannot run RedisSaver setup, falls back
-  to the shared in-process MemorySaver for the initial graph run only.
+      OPSCANVAS_CHECKPOINTER=memory forces in-memory checkpoints (local dev/tests).
+      When redis is selected but Upstash cannot run RedisSaver setup, falls back
+    to the shared in-process MemorySaver for the initial graph run only.
     """
     mode = os.environ.get("OPSCANVAS_CHECKPOINTER", "redis").lower()
     if mode == "memory":

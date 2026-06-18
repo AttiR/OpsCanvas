@@ -162,7 +162,9 @@ def _is_feedback_loop_escalation(state: dict) -> bool:
     err = state.get("_error") or ""
     if "max_feedback_loops" in err:
         return True
-    if state.get("_pipeline_phase") == "escalate" and not err.startswith("action_failed"):
+    if state.get("_pipeline_phase") == "escalate" and not err.startswith(
+        "action_failed"
+    ):
         return state.get("retry_count", 0) >= max_feedback_loops()
     return False
 
