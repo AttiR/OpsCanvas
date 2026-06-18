@@ -55,7 +55,16 @@ Parameters:
 
   AllowedOrigins:
     Type:    String
-    Default: "https://opscanvas.vercel.app"
+    Default: "https://opscanvas-pi.vercel.app"
+
+  AccountRunLimit:
+    Type:    String
+    Default: "5"
+
+  QuotaOverrideEmail:
+    Type:    String
+    NoEcho:  true
+    Default: ""
 
 Resources:
 
@@ -79,6 +88,8 @@ Resources:
           GOOGLE_CLIENT_ID:   !Ref GoogleClientId
           ALLOWED_ORIGINS:    !Ref AllowedOrigins
           APP_ENV:            !Ref Environment
+          ACCOUNT_RUN_LIMIT:  !Ref AccountRunLimit
+          QUOTA_OVERRIDE_EMAIL: !Ref QuotaOverrideEmail
 
       Events:
         ApiProxy:
