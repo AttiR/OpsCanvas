@@ -17,7 +17,7 @@ OpsCanvas meters spend per `run_id` across all LLM and Tavily calls. Totals appe
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `MAX_INCIDENT_USD` | `0.50` | Circuit breaker per incident |
-| `ACCOUNT_RUN_LIMIT` | `5` (code) / `3` (.env.example) | Lifetime runs per Google account |
+| `ACCOUNT_RUN_LIMIT` | `5` | Lifetime runs per Google account |
 
 ## Interview line
 
