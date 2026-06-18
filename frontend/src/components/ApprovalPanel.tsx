@@ -7,10 +7,11 @@ import { useState } from "react";
 import type { IncidentRun } from "../types/api";
 
 interface ApprovalPanelProps {
-  run:       IncidentRun;
-  onApprove: () => void;
-  onReject:  (feedback: string) => void;
-  loading:   boolean;
+  run:          IncidentRun;
+  onApprove:    () => void;
+  onReject:     (feedback: string) => void;
+  loading:      boolean;
+  approveLabel?: string;
 }
 
 const SEV_BADGE: Record<string, string> = {
@@ -29,7 +30,7 @@ const SEV_LABEL: Record<string, string> = {
 };
 
 export default function ApprovalPanel({
-  run, onApprove, onReject, loading,
+  run, onApprove, onReject, loading, approveLabel = "Approve — post to Slack",
 }: ApprovalPanelProps) {
   const [mode, setMode]         = useState<"idle" | "rejecting">("idle");
   const [feedback, setFeedback] = useState("");
@@ -139,7 +140,7 @@ export default function ApprovalPanel({
             disabled={loading}
             className="flex-1 px-4 py-3 rounded-xl bg-green-50 border border-green-200 text-green-700 text-sm font-semibold hover:bg-green-100 active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-150"
           >
-            {loading ? "Processing…" : "Approve — post to Slack"}
+            {loading ? "Processing…" : approveLabel}
           </button>
           <button
             onClick={() => setMode("rejecting")}

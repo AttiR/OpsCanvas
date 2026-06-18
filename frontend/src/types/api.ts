@@ -3,7 +3,7 @@
 
 export type AlertSource = "cloudwatch" | "pagerduty" | "manual";
 export type Severity    = "P1" | "P2" | "P3" | "P4";
-export type RunStatus   = "running" | "awaiting_review" | "completed" | "failed";
+export type RunStatus   = "running" | "awaiting_review" | "completed" | "failed" | "escalated" | "expired";
 export type Decision    = "approved" | "rejected";
 export type PipelinePhase =
   | "triage"
@@ -61,6 +61,7 @@ export type AppStatus =
   | { type: "awaiting_review"; run: IncidentRun }
   | { type: "reviewing"; run_id: string; decision: Decision }
   | { type: "completed"; run: IncidentRun }
+  | { type: "action_failed"; run: IncidentRun }
   | { type: "failed"; message: string };
 
 export interface User {

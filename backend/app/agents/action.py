@@ -43,6 +43,7 @@ from app.core.reliability import is_transient_http_status, node_timeout_seconds
 from app.core.redis_store import is_slack_sent, mark_slack_sent
 from app.graph.state import IncidentState
 from app.guardrails.action_auth import authorize_action
+from app.guardrails.errors import GuardrailError
 from app.guardrails.slack_output import validate_slack_payload
 
 logger = logging.getLogger(__name__)
@@ -194,7 +195,15 @@ def post_to_slack(state: IncidentState) -> bool:
         "attachments": [{"color": _severity_color(severity)}],
     }
 
-    validate_slack_payload(payload)
+    try:
+        validate_slack_payload(payload)
+    except GuardrailError as exc:
+        logger.error(
+            "Slack payload blocked by guardrail — run_id=%s: %s",
+            state.get("run_id"),
+            exc,
+        )
+        return False
 
     try:
         _post_slack_request(webhook_url, payload)

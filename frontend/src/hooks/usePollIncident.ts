@@ -7,7 +7,13 @@ import { api, ApiError } from "../api/client";
 import type { IncidentRun, RunStatus } from "../types/api";
 
 const POLL_INTERVAL_MS = 3_000;
-const TERMINAL_STATUSES: RunStatus[] = ["awaiting_review", "completed", "failed"];
+const TERMINAL_STATUSES: RunStatus[] = [
+  "awaiting_review",
+  "completed",
+  "failed",
+  "escalated",
+  "expired",
+];
 
 interface PollState {
   run:     IncidentRun | null;

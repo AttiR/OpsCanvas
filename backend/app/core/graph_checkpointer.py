@@ -16,6 +16,17 @@ from contextlib import contextmanager
 logger = logging.getLogger(__name__)
 
 _setup_complete = False
+_memory_saver = None
+
+
+def _shared_memory_saver():
+    """One in-process checkpointer — used for tests and Upstash fallback."""
+    global _memory_saver
+    if _memory_saver is None:
+        from langgraph.checkpoint.memory import MemorySaver
+
+        _memory_saver = MemorySaver()
+    return _memory_saver
 
 
 def graph_thread_config(run_id: str) -> dict:
@@ -46,15 +57,15 @@ def _checkpoint_ttl_seconds() -> int | None:
 @contextmanager
 def graph_checkpointer():
     """
-    Yield a LangGraph checkpointer for one graph execution.
+      Yield a LangGraph checkpointer for one graph execution.
 
-    OPSCANVAS_CHECKPOINTER=memory forces in-memory checkpoints (tests).
+      OPSCANVAS_CHECKPOINTER=memory forces in-memory checkpoints (local dev/tests).
+      When redis is selected but Upstash cannot run RedisSaver setup, falls back
+    to the shared in-process MemorySaver for the initial graph run only.
     """
     mode = os.environ.get("OPSCANVAS_CHECKPOINTER", "redis").lower()
     if mode == "memory":
-        from langgraph.checkpoint.memory import MemorySaver
-
-        yield MemorySaver()
+        yield _shared_memory_saver()
         return
 
     from langgraph.checkpoint.redis import RedisSaver
@@ -69,17 +80,23 @@ def graph_checkpointer():
     )
 
     global _setup_complete
+    use_saver = saver
     if not _setup_complete:
         try:
             saver.setup()
             _setup_complete = True
         except Exception as exc:
-            logger.warning("Redis checkpointer setup failed (will retry): %s", exc)
+            logger.warning(
+                "Redis checkpointer unavailable (%s) — using in-process memory "
+                "(human-approve resume uses redis_store, not this checkpoint)",
+                exc,
+            )
+            use_saver = _shared_memory_saver()
 
     try:
-        yield saver
+        yield use_saver
     finally:
-        if saver._owns_its_client:
+        if use_saver is saver and saver._owns_its_client:
             saver._redis.close()
             pool = getattr(saver._redis, "connection_pool", None)
             if pool is not None:
