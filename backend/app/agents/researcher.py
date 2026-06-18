@@ -25,12 +25,17 @@ import json
 import logging
 import os
 
-import anthropic
+from langfuse import observe
 from tavily import TavilyClient
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.agents.models import RunbookResult, WebResult
 from app.agents.parsing import parse_llm_json
+from app.core.langfuse_tracing import annotate_node
+from app.core.cost_meter import record_tool
+from app.core.reliability import call_llm
 from app.graph.state import IncidentState
+from app.guardrails.audit import log_guardrail
 from app.integrations.sourciq import query_sourciq
 
 logger = logging.getLogger(__name__)
@@ -118,31 +123,56 @@ def _query_sourciq_for_incident(state: IncidentState) -> list[RunbookResult]:
     return results[:MAX_RUNBOOKS]
 
 
-def _search_web(queries: list[str]) -> list[WebResult]:
-    """Search Tavily for each query."""
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=8))
+def _tavily_search(client: TavilyClient, query: str) -> dict:
+    return client.search(query, max_results=2)
+
+
+def _search_web(
+    queries: list[str],
+    run_id: str,
+    state: IncidentState,
+) -> tuple[list[WebResult], bool]:
+    """
+    Search Tavily for each query.
+
+    Returns (results, degraded). degraded=True when Tavily is unavailable.
+    """
     api_key = os.environ.get("TAVILY_API_KEY", "")
     if not api_key:
         logger.warning("TAVILY_API_KEY not set — skipping web search")
-        return []
+        return [], True
 
     client = TavilyClient(api_key=api_key)
-    results = []
+    results: list[WebResult] = []
+    tavily_calls = 0
+    degraded = False
 
-    for query in queries[:3]:  # cap API calls
-        try:
-            response = client.search(query, max_results=2)
-            for item in response.get("results", []):
-                results.append(
-                    WebResult(
-                        title=item.get("title", ""),
-                        url=item.get("url", ""),
-                        content=item.get("content", "")[:500],  # truncate
-                        score=item.get("score", 0.0),
+    try:
+        for query in queries[:3]:  # cap API calls
+            try:
+                response = _tavily_search(client, query)
+                tavily_calls += 1
+                for item in response.get("results", []):
+                    results.append(
+                        WebResult(
+                            title=item.get("title", ""),
+                            url=item.get("url", ""),
+                            content=item.get("content", "")[:500],
+                            score=item.get("score", 0.0),
+                        )
                     )
-                )
-        except Exception as exc:
-            logger.warning("Tavily query failed for '%s': %s", query, exc)
-            continue
+            except Exception as exc:
+                logger.warning("Tavily query failed for '%s': %s", query, exc)
+                degraded = True
+                continue
+    except Exception as exc:
+        logger.error("Tavily search unavailable — run_id=%s: %s", run_id, exc)
+        log_guardrail("tavily_unavailable_degraded", state)
+        return [], True
+
+    if degraded and not results:
+        log_guardrail("tavily_unavailable_degraded", state)
 
     # Deduplicate by URL, sort by score
     seen: set[str] = set()
@@ -152,7 +182,10 @@ def _search_web(queries: list[str]) -> list[WebResult]:
             seen.add(r.url)
             deduped.append(r)
 
-    return deduped[:MAX_WEB]
+    if tavily_calls:
+        record_tool(run_id, "researcher", "tavily", tavily_calls)
+
+    return deduped[:MAX_WEB], degraded and not deduped
 
 
 def _synthesise_research_notes(
@@ -180,10 +213,9 @@ def _synthesise_research_notes(
 
     context = "\n\n".join(context_parts)
 
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=512,
+    response = call_llm(
+        run_id=state["run_id"],
+        node="researcher",
         system=RESEARCHER_SYSTEM_PROMPT,
         messages=[
             {
@@ -195,6 +227,7 @@ def _synthesise_research_notes(
                 ),
             }
         ],
+        max_tokens=512,
     )
 
     try:
@@ -204,6 +237,7 @@ def _synthesise_research_notes(
         return response.content[0].text.strip()
 
 
+@observe(name="researcher")
 def run_researcher(state: IncidentState) -> dict:
     """
     LangGraph node function.
@@ -212,9 +246,10 @@ def run_researcher(state: IncidentState) -> dict:
         state: Current IncidentState
 
     Returns:
-        dict with keys: runbooks_found, web_results
+        dict with keys: runbooks_found, web_results, degraded
     """
     logger.info("Researcher agent starting — run_id=%s", state["run_id"])
+    annotate_node("researcher", severity=state.get("severity"))
 
     # 1. Query Sourciq for runbooks
     runbooks = _query_sourciq_for_incident(state)
@@ -223,16 +258,24 @@ def run_researcher(state: IncidentState) -> dict:
     # 2. Build web search queries
     queries = _build_search_queries(state)
 
-    # 3. Search Tavily
-    web_results = _search_web(queries)
-    logger.info("Tavily returned %d result(s)", len(web_results))
+    # 3. Search Tavily (degrade gracefully on failure)
+    web_results, degraded = _search_web(queries, state["run_id"], state)
+    logger.info(
+        "Tavily returned %d result(s) degraded=%s",
+        len(web_results),
+        degraded,
+    )
 
     # 4. Synthesise research notes (stored in state on Day 2)
     _synthesise_research_notes(state, runbooks, web_results)
 
     logger.info("Researcher complete — run_id=%s", state["run_id"])
 
-    return {
+    updates: dict = {
         "runbooks_found": [r.model_dump() for r in runbooks],
         "web_results": [r.model_dump() for r in web_results],
     }
+    if degraded:
+        updates["degraded"] = True
+        updates["triage_confidence"] = min(state.get("triage_confidence") or 1.0, 0.5)
+    return updates

@@ -16,7 +16,7 @@ Why Redis persistence is required:
 
 Key schema:
     opscanvas:run:{run_id} → JSON-serialised IncidentState
-    TTL: 24 hours (incidents must be reviewed within 24 hours)
+    TTL: APPROVAL_TTL_HOURS + 2h buffer (see run_state_ttl_seconds)
 
 Upstash specifics:
     - Uses UPSTASH_REDIS_URL + UPSTASH_REDIS_TOKEN from environment
@@ -35,7 +35,15 @@ logger = logging.getLogger(__name__)
 
 # Key prefix and TTL
 KEY_PREFIX = "opscanvas:run:"
-TTL_SECONDS = 86_400  # 24 hours
+SENT_KEY_PREFIX = "opscanvas:sent:"
+SENT_TTL_SECONDS = 86_400  # 24 hours — idempotent Slack delivery
+
+
+def run_state_ttl_seconds() -> int:
+    """Redis TTL for opscanvas:run:* — approval window plus a short grace period."""
+    from app.core.approval_ttl import approval_ttl_hours
+
+    return approval_ttl_hours() * 3600 + 7200  # +2h after approval deadline
 
 
 def _get_client() -> redis_lib.Redis:
@@ -66,7 +74,7 @@ def save_state(run_id: str, state: dict[str, Any]) -> None:
         client = _get_client()
         client.setex(
             name=key,
-            time=TTL_SECONDS,
+            time=run_state_ttl_seconds(),
             value=json.dumps(state, default=str),
         )
         logger.info("State saved — run_id=%s key=%s", run_id, key)
@@ -113,6 +121,30 @@ def delete_state(run_id: str) -> None:
         logger.info("State deleted — run_id=%s", run_id)
     except Exception as exc:
         logger.error("Failed to delete state run_id=%s: %s", run_id, exc)
+
+
+def slack_sent_key(run_id: str) -> str:
+    return f"{SENT_KEY_PREFIX}{run_id}"
+
+
+def is_slack_sent(run_id: str) -> bool:
+    """True if Slack was already posted for this incident (resume is a no-op)."""
+    try:
+        client = _get_client()
+        return client.get(slack_sent_key(run_id)) is not None
+    except Exception as exc:
+        logger.error("Failed to check slack sent run_id=%s: %s", run_id, exc)
+        return False
+
+
+def mark_slack_sent(run_id: str, message_ts: str = "1") -> None:
+    """Record successful Slack delivery with TTL."""
+    try:
+        client = _get_client()
+        client.setex(slack_sent_key(run_id), SENT_TTL_SECONDS, message_ts)
+        logger.info("Slack delivery recorded — run_id=%s", run_id)
+    except Exception as exc:
+        logger.error("Failed to mark slack sent run_id=%s: %s", run_id, exc)
 
 
 def list_pending_runs() -> list[str]:

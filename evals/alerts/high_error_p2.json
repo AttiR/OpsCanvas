@@ -1,0 +1,10 @@
+{
+  "AlarmName": "HighErrorRate",
+  "AlarmDescription": "5xx error rate above 5% for 10 minutes on payment-service",
+  "MetricName": "HTTP5xxRate",
+  "Threshold": 5,
+  "CurrentValue": 8.2,
+  "service": "payment-service",
+  "region": "eu-north-1",
+  "impact": "degraded checkout — partial user impact"
+}

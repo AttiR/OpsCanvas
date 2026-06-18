@@ -21,14 +21,17 @@ Why P4 auto-closes:
 
 import json
 import logging
-import os
 
-import anthropic
+from langfuse import observe
 from pydantic import ValidationError
 
 from app.agents.models import TriageResult
 from app.agents.parsing import parse_llm_json
+from app.core.reliability import call_llm
+from app.core.langfuse_tracing import annotate_node
 from app.graph.state import IncidentState
+from app.guardrails.audit import log_guardrail
+from app.guardrails.injection import scan_alert_injection
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +49,8 @@ You must respond with a JSON object matching this exact schema:
 {
   "severity": "P1" | "P2" | "P3" | "P4",
   "affected_services": ["service_name_1", "service_name_2"],
-  "triage_reasoning": "One paragraph explaining your severity classification."
+  "triage_reasoning": "One paragraph explaining your severity classification.",
+  "confidence": 0.0 to 1.0
 }
 
 Be specific about affected services. Use lowercase kebab-case names
@@ -55,6 +59,7 @@ Your reasoning must justify why you chose that severity level.
 Respond ONLY with the JSON object — no preamble, no explanation outside the JSON."""
 
 
+@observe(name="triage")
 def run_triage(state: IncidentState) -> dict:
     """
     LangGraph node function — takes state, returns dict of updates.
@@ -70,6 +75,20 @@ def run_triage(state: IncidentState) -> dict:
 
     alert_payload = state["alert_payload"]
     alert_source = state["alert_source"]
+    annotate_node("triage", alert_source=alert_source)
+
+    if scan_alert_injection(alert_payload):
+        log_guardrail("injection_scan_blocked", state)
+        return {
+            "severity": "P2",
+            "affected_services": ["unknown"],
+            "triage_reasoning": (
+                "Guardrail: alert text matched injection patterns. "
+                "Escalating for human review without LLM triage."
+            ),
+            "triage_confidence": 0.0,
+            "injection_detected": True,
+        }
 
     # Format the alert for Claude
     user_message = f"""Alert source: {alert_source}
@@ -80,13 +99,12 @@ Alert payload:
 Classify the severity of this alert and identify affected services."""
 
     # Call Claude with structured output
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=512,
+    response = call_llm(
+        run_id=state["run_id"],
+        node="triage",
         system=TRIAGE_SYSTEM_PROMPT,
         messages=[{"role": "user", "content": user_message}],
+        max_tokens=512,
     )
 
     raw_text = response.content[0].text.strip()
@@ -103,11 +121,13 @@ Classify the severity of this alert and identify affected services."""
             severity="P2",
             affected_services=["unknown"],
             triage_reasoning=f"Triage validation failed: {exc}. Defaulting to P2.",
+            confidence=0.3,
         )
 
     logger.info(
-        "Triage complete — severity=%s services=%s",
+        "Triage complete — severity=%s confidence=%s services=%s",
         result.severity,
+        result.confidence,
         result.affected_services,
     )
 
@@ -115,4 +135,6 @@ Classify the severity of this alert and identify affected services."""
         "severity": result.severity,
         "affected_services": result.affected_services,
         "triage_reasoning": result.triage_reasoning,
+        "triage_confidence": result.confidence,
+        "injection_detected": False,
     }

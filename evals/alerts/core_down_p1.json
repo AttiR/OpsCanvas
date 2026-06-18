@@ -1,0 +1,10 @@
+{
+  "AlarmName": "CoreAPIUnavailable",
+  "AlarmDescription": "100% of health checks failing on core API — all checkout traffic blocked",
+  "MetricName": "HealthyHostCount",
+  "Threshold": 1,
+  "CurrentValue": 0,
+  "service": "core-api",
+  "region": "eu-north-1",
+  "impact": "full outage — revenue impacting"
+}

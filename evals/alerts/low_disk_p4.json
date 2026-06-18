@@ -1,0 +1,10 @@
+{
+  "AlarmName": "LowDiskSpace",
+  "AlarmDescription": "Disk usage above 80% on logging host — no customer traffic",
+  "MetricName": "DiskSpaceUtilization",
+  "Threshold": 80,
+  "CurrentValue": 82,
+  "service": "log-aggregator",
+  "region": "eu-north-1",
+  "impact": "internal monitoring only"
+}

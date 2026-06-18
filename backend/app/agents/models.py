@@ -39,6 +39,12 @@ class TriageResult(BaseModel):
     triage_reasoning: str = Field(
         description="One paragraph explaining the severity classification"
     )
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Model confidence in severity classification (0-1)",
+    )
 
 
 # ── Researcher agent output ───────────────────────────────────────

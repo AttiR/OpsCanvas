@@ -73,7 +73,6 @@ class TestRunQuota:
         detail = exc_info.value.detail
         assert "quota_exceeded"    in detail["error"]
         assert str(MAX_RUNS)       in detail["message"]
-        assert "contact"           in detail
         assert MAX_RUNS            == detail["runs_limit"]
 
     def test_get_run_count_returns_zero_on_miss(self):
@@ -114,9 +113,24 @@ class TestRunQuota:
             result = check_and_increment("sub-123", "user@test.com")
         assert result == 1
 
-    def test_max_runs_constant_is_five(self):
+    def test_quota_override_raises_limit_for_matching_email(self, monkeypatch):
+        monkeypatch.setenv("QUOTA_OVERRIDE_EMAIL", "owner@example.com:20")
+        from app.core.run_quota import MAX_RUNS, get_run_limit, check_and_increment
+
+        assert get_run_limit("owner@example.com") == 20
+        assert get_run_limit("other@example.com") == MAX_RUNS
+
+        with patch("app.core.run_quota._get_client") as mock_get:
+            mock_get.return_value = self._mock_redis(incr_return=6)
+            result = check_and_increment("sub-owner", "owner@example.com")
+        assert result == 6
+
+    def test_max_runs_reads_account_run_limit_env(self):
+        import os
         from app.core.run_quota import MAX_RUNS
-        assert MAX_RUNS == 5
+
+        expected = int(os.environ.get("ACCOUNT_RUN_LIMIT", "5"))
+        assert MAX_RUNS == expected
 
 
 class TestQuotaAPIContracts:

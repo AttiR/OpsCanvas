@@ -1,0 +1,10 @@
+{
+  "AlarmName": "CacheHitRateLow",
+  "AlarmDescription": "Redis cache hit rate dropped to 60% — elevated DB load, workaround available",
+  "MetricName": "CacheHitRate",
+  "Threshold": 80,
+  "CurrentValue": 60,
+  "service": "session-cache",
+  "region": "eu-north-1",
+  "impact": "minor latency increase — no outage"
+}

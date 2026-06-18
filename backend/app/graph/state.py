@@ -33,6 +33,8 @@ class IncidentState(TypedDict):
     severity: Literal["P1", "P2", "P3", "P4"] | None
     affected_services: list[str]
     triage_reasoning: str  # why the agent chose this severity
+    triage_confidence: float | None  # 0-1; guardrail abstain if below threshold
+    injection_detected: bool  # True if injection scan fired before triage LLM
 
     # ── Research output ───────────────────────────────────────────
     # Written by the Researcher agent. Read by Synthesiser.
@@ -57,4 +59,8 @@ class IncidentState(TypedDict):
 
     # ── Metadata ──────────────────────────────────────────────────
     run_id: str  # UUID — used as Redis key for state persistence
-    retry_count: int  # incremented on each Synthesiser retry (max 3)
+    retry_count: int  # human feedback loops (max MAX_FEEDBACK_LOOPS)
+    degraded: bool  # True when external tools failed — synth from alert alone
+    outcome: str | None  # escalated | completed | etc.
+    approver_sub: str | None  # Google Auth subject — who approved / rejected
+    approver_email: str | None  # human-readable approver (audit only)
