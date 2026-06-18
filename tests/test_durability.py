@@ -97,47 +97,34 @@ class TestDurability:
 
             assert mock_post.call_count == 1
 
-    def test_execute_action_resumes_from_checkpoint(self, memory_checkpointer):
+    def test_execute_action_posts_slack_from_redis_state(self):
         from app.core.graph_runner import execute_action
 
         run_id = "exec-action-1"
         redis_state = _stub_state()
         redis_state["run_id"] = run_id
         redis_state["human_decision"] = "approved"
+        redis_state["approver_sub"] = "engineer@example.com"
+        redis_state["_status"] = "running"
+        redis_state["_pipeline_phase"] = "action"
 
         saved = {}
 
         def fake_save(rid, state):
             saved.update(state)
 
-        def fake_load(rid):
-            return {**redis_state, **saved}
-
         with (
-            patch("app.core.graph_runner.graph_checkpointer") as mock_cp_ctx,
-            patch("app.core.graph_runner.load_state", side_effect=fake_load),
+            patch("app.core.graph_runner.load_state", return_value=dict(redis_state)),
             patch("app.core.graph_runner.save_state", side_effect=fake_save),
             patch("app.core.graph_runner.flush_langfuse"),
             patch("app.core.graph_runner.incident_root_span") as mock_span,
-            patch("app.graph.builder.run_triage", return_value={}),
-            patch("app.graph.builder.run_researcher", return_value={}),
-            patch("app.graph.builder.run_synthesiser", return_value={}),
-            patch("app.graph.builder.save_state"),
-            patch("app.graph.builder.load_state", return_value={}),
             patch("app.agents.action.post_to_slack", return_value=True),
             patch("app.agents.action.is_slack_sent", return_value=False),
             patch("app.agents.action.mark_slack_sent"),
+            patch("app.agents.action.record_action_audit"),
         ):
             mock_span.return_value.__enter__ = MagicMock(return_value=MagicMock())
             mock_span.return_value.__exit__ = MagicMock(return_value=False)
-            mock_cp_ctx.return_value.__enter__ = MagicMock(return_value=memory_checkpointer)
-            mock_cp_ctx.return_value.__exit__ = MagicMock(return_value=False)
-
-            # Seed checkpoint at action interrupt
-            graph = build_graph(memory_checkpointer)
-            config = {"configurable": {"thread_id": run_id}}
-            graph.invoke(redis_state, config)
-            assert graph.get_state(config).next == ("action",)
 
             execute_action(run_id)
 

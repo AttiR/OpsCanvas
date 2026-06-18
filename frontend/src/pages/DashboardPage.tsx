@@ -261,7 +261,7 @@ export default function DashboardPage() {
       return;
     }
 
-    if (appStatus.type !== "polling") return;
+    if (appStatus.type !== "polling" && appStatus.type !== "reviewing") return;
     if (run.status === "awaiting_review" && !run.human_decision) {
       if (appStatus.pendingDecision === "approved") return;
       // Wait for synthesiser retry — stale poll data still has retry_count from before reject
@@ -272,6 +272,15 @@ export default function DashboardPage() {
       ) return;
       setPollSeed(null);
       setAppStatus({ type: "awaiting_review", run });
+    }
+
+    if (
+      run.human_decision === "approved" &&
+      !run.slack_posted &&
+      (run.status === "failed" || run.status === "escalated")
+    ) {
+      setPollSeed(null);
+      setAppStatus({ type: "action_failed", run });
     }
   }, [run, appStatus]);
 
@@ -317,6 +326,26 @@ export default function DashboardPage() {
       setAppStatus({ type: "failed", message });
     }
   }, [credential, refreshQuota]);
+
+  const handleRetrySlack = useCallback(async () => {
+    if (!credential || appStatus.type !== "action_failed") return;
+    const run_id = appStatus.run.run_id;
+    setAppStatus({ type: "reviewing", run_id, decision: "approved" });
+    try {
+      const updated = await api.reviewIncident(run_id, { decision: "approved" }, credential);
+      setPollSeed(updated);
+      if (updated.status === "completed" && updated.slack_posted) {
+        setAppStatus({ type: "completed", run: updated });
+      } else {
+        setAppStatus({ type: "polling", run_id, pendingDecision: "approved" });
+      }
+    } catch (err) {
+      setAppStatus({
+        type:    "failed",
+        message: err instanceof ApiError ? err.message : "Slack retry failed",
+      });
+    }
+  }, [credential, appStatus]);
 
   const handleApprove = useCallback(async () => {
     if (!credential || appStatus.type !== "awaiting_review") return;
@@ -535,6 +564,27 @@ export default function DashboardPage() {
 
             {appStatus.type === "completed" && (
               <CompletedCard run={appStatus.run} />
+            )}
+
+            {appStatus.type === "action_failed" && (
+              <div className="card p-5 border-p2-border animate-fade-in space-y-4">
+                <div>
+                  <p className="text-sm font-semibold text-p2-text mb-1">
+                    Approved — Slack post did not complete
+                  </p>
+                  <p className="text-xs text-ink-secondary">
+                    Your approval was recorded but the Slack action failed or was blocked.
+                    Check <code className="text-xs">SLACK_WEBHOOK_URL</code> in Lambda env, then retry.
+                  </p>
+                </div>
+                <ApprovalPanel
+                  run={appStatus.run}
+                  onApprove={handleRetrySlack}
+                  onReject={handleReject}
+                  loading={isLoading}
+                  approveLabel="Retry Slack post"
+                />
+              </div>
             )}
 
             {appStatus.type === "failed" && (

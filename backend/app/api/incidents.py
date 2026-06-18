@@ -157,6 +157,26 @@ def _get_run_status(state: dict) -> str:
     return "running"
 
 
+def _is_feedback_loop_escalation(state: dict) -> bool:
+    """True when escalated because human rejected too many times — not retryable."""
+    err = state.get("_error") or ""
+    if "max_feedback_loops" in err:
+        return True
+    if state.get("_pipeline_phase") == "escalate" and not err.startswith("action_failed"):
+        return state.get("retry_count", 0) >= max_feedback_loops()
+    return False
+
+
+def _can_retry_slack_action(state: dict) -> bool:
+    """Approve again when Slack/action failed but feedback-loop cap was not hit."""
+    if state.get("slack_posted"):
+        return False
+    if _is_feedback_loop_escalation(state):
+        return False
+    status = _get_run_status(state)
+    return status in ("failed", "escalated", "running")
+
+
 def _to_incident_response(run_id: str, state: dict) -> IncidentRunResponse:
     costs = cost_from_state(state)
     return IncidentRunResponse(
@@ -353,10 +373,34 @@ def review_incident(
         )
 
     current_status = _get_run_status(state)
+    if body.decision == "approved" and _can_retry_slack_action(state):
+        approver_sub = user_info.get("sub", "")
+        approver_email = user_info.get("email", "")
+        state["approver_sub"] = approver_sub
+        state["approver_email"] = approver_email
+        state["human_decision"] = "approved"
+        state["human_feedback"] = body.feedback
+        state.pop("outcome", None)
+        state.pop("_error", None)
+        state["_status"] = "running"
+        state["_pipeline_phase"] = "action"
+        record_action_audit(state, "review_approved", approver=approver_sub)
+        save_state(run_id, state)
+        dispatch_background("run_action", run_id)
+        return _to_incident_response(run_id, state)
+
     if current_status not in ("awaiting_review", "running"):
+        if body.decision == "approved" and _is_feedback_loop_escalation(state):
+            detail = (
+                f"Run {run_id} exhausted feedback retries — operator review required"
+            )
+        elif body.decision == "approved" and state.get("slack_posted"):
+            detail = f"Run {run_id} already completed — Slack was posted"
+        else:
+            detail = f"Run {run_id} is '{current_status}' — cannot review"
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Run {run_id} is '{current_status}' — cannot review",
+            detail=detail,
         )
 
     approver_sub = user_info.get("sub", "")

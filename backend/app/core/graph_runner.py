@@ -11,8 +11,6 @@ checkpoint and continues from the exact node.
 import logging
 from typing import Any
 
-from langgraph.types import Command
-
 from app.core.approval_ttl import expire_pending_approval, is_approval_expired
 from app.core.cost_meter import CostBreakerError
 from app.core.dead_letter import dead_letter_incident
@@ -27,6 +25,20 @@ from app.core.redis_store import load_state, save_state
 from app.graph.builder import build_graph, run_human_review
 
 logger = logging.getLogger(__name__)
+
+
+def _mark_action_failed(run_id: str, exc: Exception, root: Any) -> None:
+    """Slack/action failure — failed status, retryable via POST /review approve."""
+    try:
+        current = load_state(run_id) or {}
+        current["_status"] = "failed"
+        current["_pipeline_phase"] = "action"
+        current["_error"] = f"action_failed: {exc}"
+        # Keep human_decision=approved so the UI can retry posting to Slack.
+        save_state(run_id, current)
+        finalize_root_span(root, current)
+    except Exception:
+        pass
 
 
 def _mark_run_failed(
@@ -207,10 +219,14 @@ def execute_synthesiser_retry(run_id: str) -> None:
 
 def execute_action(run_id: str, *, approver: str | None = None) -> None:
     """
-    Resume a checkpointed graph after human approval.
+    Run the action node after human approval.
 
-    Runs the action node on a new Lambda/process; Slack delivery is idempotent.
+    Resume uses opscanvas:run:{run_id} in Redis — not LangGraph RedisSaver.
+    Upstash lacks RedisJSON/FT commands RedisSaver needs, and in-memory
+    checkpoints do not survive a second thread/Lambda invocation.
     """
+    from app.agents.action import run_action
+
     with incident_root_span(run_id, "run_action") as root:
         try:
             current = load_state(run_id)
@@ -233,48 +249,37 @@ def execute_action(run_id: str, *, approver: str | None = None) -> None:
                 finalize_root_span(root, current)
                 return
 
+            current["run_id"] = run_id
+            current["human_decision"] = "approved"
+            if approver and not current.get("approver_sub"):
+                current["approver_sub"] = approver
             current["_pipeline_phase"] = "action"
             current["_status"] = "running"
             save_state(run_id, current)
 
-            with graph_checkpointer() as checkpointer:
-                graph = build_graph(checkpointer)
-                config = graph_thread_config(run_id)
-
-                graph.update_state(
-                    config,
-                    {
-                        "human_decision": "approved",
-                        "human_feedback": current.get("human_feedback"),
-                        "_pipeline_phase": "action",
-                        "_status": "running",
-                    },
+            updates = run_action(current)
+            final = {**current, **updates}
+            final["_status"] = "completed" if final.get("slack_posted") else "failed"
+            final["_pipeline_phase"] = "action"
+            if not final.get("slack_posted"):
+                final["_error"] = (
+                    final.get("_error")
+                    or "action_failed: slack post returned false"
                 )
-
-                graph.invoke(
-                    Command(
-                        resume={
-                            "approval": current.get("approver_sub")
-                            or approver
-                            or "engineer"
-                        }
-                    ),
-                    config,
-                )
-
-                final = _merge_checkpoint_to_redis(run_id, graph, config)
-                final["_status"] = "completed"
-                final["_pipeline_phase"] = "action"
-                save_state(run_id, final)
+            save_state(run_id, final)
 
             finalize_root_span(root, final)
-            logger.info("Action complete — run_id=%s", run_id)
+            logger.info(
+                "Action complete — run_id=%s slack_posted=%s",
+                run_id,
+                final.get("slack_posted"),
+            )
         except CostBreakerError as exc:
             logger.error("Cost breaker on action — run_id=%s: %s", run_id, exc)
-            _mark_run_failed(run_id, exc, root, cost_breaker=True)
+            _mark_run_failed(run_id, exc, root, cost_breaker=True, dead_letter=False)
         except Exception as exc:
             logger.error("Action failed — run_id=%s: %s", run_id, exc)
-            _mark_run_failed(run_id, exc, root)
+            _mark_action_failed(run_id, exc, root)
     flush_langfuse()
 
 
