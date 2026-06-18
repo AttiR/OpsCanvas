@@ -112,10 +112,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: detect-changes
-    # Only when agent / eval code or fixtures changed — not README, docs, frontend-only, etc.
+    # Only when agent / eval code changed (not README/docs). API key checked in steps.
     if: >-
       needs.detect-changes.outputs.agent == 'true' &&
-      secrets.ANTHROPIC_API_KEY != '' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
 
@@ -133,7 +132,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check ANTHROPIC_API_KEY
+        id: eval_key
+        run: |
+          if [ -z "${ANTHROPIC_API_KEY}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANTHROPIC_API_KEY not set — skipping agent eval"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Python 3.12
+        if: steps.eval_key.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -143,9 +153,11 @@ jobs:
             requirements-dev.txt
 
       - name: Install dependencies
+        if: steps.eval_key.outputs.skip != 'true'
         run: pip install -r backend/requirements.txt -r requirements-dev.txt
 
       - name: Agent eval suite (Layer 2 thresholds)
+        if: steps.eval_key.outputs.skip != 'true'
         run: |
           mkdir -p eval-results
           set -o pipefail
@@ -156,7 +168,7 @@ jobs:
 
       - name: Upload eval log
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.eval_key.outputs.skip != 'true'
         with:
           name:           agent-eval-results
           path:           eval-results/
@@ -250,7 +262,7 @@ jobs:
           fi
 
           if [[ "$eval_result" == "skipped" ]]; then
-            echo "Agent eval skipped (no agent/eval path changes, no API key, or fork PR)"
+            echo "Agent eval skipped (no agent/eval path changes, fork PR, or no API key)"
           fi
 
           echo "CI gate passed"
