@@ -39,14 +39,24 @@ class TestActionAgent:
 
     def test_run_action_returns_slack_posted(self):
         from app.agents.action import run_action
-        with patch("app.agents.action.post_to_slack", return_value=True):
+        with (
+            patch("app.agents.action.is_slack_sent", return_value=False),
+            patch("app.agents.action.mark_slack_sent"),
+            patch("app.agents.action.record_action_audit"),
+            patch("app.agents.action.post_to_slack", return_value=True),
+        ):
             result = run_action(self._make_state())
         assert "slack_posted" in result
         assert result["slack_posted"] is True
 
     def test_run_action_returns_false_on_failure(self):
         from app.agents.action import run_action
-        with patch("app.agents.action.post_to_slack", return_value=False):
+        with (
+            patch("app.agents.action.is_slack_sent", return_value=False),
+            patch("app.agents.action.mark_slack_sent"),
+            patch("app.agents.action.record_action_audit"),
+            patch("app.agents.action.post_to_slack", return_value=False),
+        ):
             result = run_action(self._make_state())
         assert result["slack_posted"] is False
 

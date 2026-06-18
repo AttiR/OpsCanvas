@@ -23,14 +23,23 @@ LangGraph interrupt pattern:
 
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
+from langfuse import observe
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.triage import run_triage
 from app.agents.researcher import run_researcher
 from app.agents.synthesiser import run_synthesiser
+from app.agents.action import run_action
+from app.core.langfuse_tracing import annotate_node
 from app.core.redis_store import load_state, save_state
+from app.guardrails.audit import log_guardrail
+from app.guardrails.triage_abstain import (
+    is_auto_close_eligible,
+    should_abstain_after_triage,
+)
 from app.graph.state import IncidentState
 
 logger = logging.getLogger(__name__)
@@ -58,7 +67,7 @@ def _persist_pipeline_progress(
         return
 
     current["_pipeline_phase"] = phase
-    if current.get("severity") == "P4":
+    if is_auto_close_eligible(current):
         current["_status"] = "completed"
     elif existing.get("_status") != "awaiting_review":
         current["_status"] = "running"
@@ -88,6 +97,7 @@ def _with_checkpoint(phase: str, fn):
 # ── Human review node — real interrupt ───────────────────────────
 
 
+@observe(name="human_review")
 def run_human_review(state: IncidentState) -> dict:
     """
     Human review node.
@@ -97,6 +107,7 @@ def run_human_review(state: IncidentState) -> dict:
     """
     run_id = state["run_id"]
     logger.info("Human review — saving state run_id=%s", run_id)
+    annotate_node("human_review")
 
     existing = load_state(run_id) or {}
     if existing.get("human_decision") == "approved":
@@ -115,31 +126,36 @@ def run_human_review(state: IncidentState) -> dict:
     # Merge Redis state so we never clobber a concurrent approval
     current = {**existing, **dict(state)}
     current["_status"] = "awaiting_review"
+    current["_pipeline_phase"] = "human_review"
+    if not current.get("_awaiting_review_since"):
+        current["_awaiting_review_since"] = datetime.now(timezone.utc).isoformat()
     save_state(run_id, current)
 
-    # Return current state unchanged — graph ends here
-    # FastAPI /review endpoint will call run_action directly
+    # Graph continues to action; interrupt_before=["action"] pauses before Slack.
     return {
         "human_decision": state.get("human_decision"),
         "human_feedback": state.get("human_feedback"),
     }
 
 
-# ── Action placeholder (Day 3) ────────────────────────────────────
-
-
-def run_action(state: IncidentState) -> dict:
-    """Placeholder — Slack post implemented in Day 3."""
-    logger.info("Action placeholder — run_id=%s", state["run_id"])
-    return {"slack_posted": False}
+# ── Action node (Slack) — real implementation in agents/action.py ─
 
 
 # ── Conditional edges ─────────────────────────────────────────────
 
 
 def route_after_triage(state: IncidentState) -> str:
-    """P4 → END (auto-close). P1/P2/P3 → researcher."""
+    """P4 + high confidence → END. Low confidence or P1–P3 → researcher."""
     from langgraph.graph import END
+
+    if should_abstain_after_triage(state):
+        log_guardrail(
+            "low_confidence_abstain",
+            state,
+            confidence=state.get("triage_confidence"),
+            severity=state.get("severity"),
+        )
+        return "researcher"
 
     severity = state.get("severity")
     if severity == "P4":
@@ -149,32 +165,36 @@ def route_after_triage(state: IncidentState) -> str:
 
 
 def route_after_review(state: IncidentState) -> str:
-    """approved → action. rejected → synthesiser (with feedback)."""
+    """approved → action. rejected → synthesiser or escalate at loop cap."""
+    from app.core.reliability import max_feedback_loops
+
     decision = state.get("human_decision")
     retry_count = state.get("retry_count", 0)
 
-    from app.agents.synthesiser import MAX_RETRIES
-
     if decision == "approved":
         return "action"
-    if retry_count >= MAX_RETRIES:
+    if retry_count >= max_feedback_loops():
         logger.warning(
-            "Max retries reached — forcing action run_id=%s",
+            "Max feedback loops (%d) — escalating run_id=%s",
+            max_feedback_loops(),
             state["run_id"],
         )
-        return "action"
+        return "escalate"
     return "synthesiser"
 
 
 # ── Graph builder ─────────────────────────────────────────────────
 
 
-def build_graph():
+def build_graph(checkpointer=None):
     """
-    Assemble and compile the LangGraph StateGraph.
-    Day 2: replaces placeholder synthesiser and human_review with
-    real implementations.
+    Assemble and compile the LangGraph StateGraph with a durable checkpointer.
+
+    Every node transition is checkpointed. interrupt_before=["action"] pauses
+    for human approval before any Slack post; resume via graph.invoke(Command(...)).
     """
+    from langgraph.checkpoint.memory import MemorySaver
+
     graph = StateGraph(IncidentState)
 
     # Nodes — checkpoints persist phase to Redis for production polling
@@ -194,19 +214,14 @@ def build_graph():
         {"researcher": "researcher", END: END},
     )
 
-    # Linear middle
+    # Linear middle → human review → action (paused before action executes)
     graph.add_edge("researcher", "synthesiser")
     graph.add_edge("synthesiser", "human_review")
+    graph.add_edge("human_review", "action")
+    graph.add_edge("action", END)
 
-    # Graph pauses here — engineer reviews via API.
-    # Approve → action runs in FastAPI background thread.
-    # Reject  → synthesiser retry runs in FastAPI background thread.
-    graph.add_edge("human_review", END)
-
-    # checkpointer=None here — we use Redis manually for Lambda compatibility
-    # LangGraph's built-in checkpointers target asyncpg/SQLite which add
-    # complexity on Lambda. Manual Redis persistence is explicit and testable.
-    return graph.compile()
+    cp = checkpointer if checkpointer is not None else MemorySaver()
+    return graph.compile(checkpointer=cp, interrupt_before=["action"])
 
 
 def create_initial_state(
@@ -222,6 +237,8 @@ def create_initial_state(
         severity=None,
         affected_services=[],
         triage_reasoning="",
+        triage_confidence=None,
+        injection_detected=False,
         runbooks_found=[],
         web_results=[],
         incident_summary="",
@@ -232,6 +249,10 @@ def create_initial_state(
         slack_posted=False,
         run_id=str(uuid.uuid4()),
         retry_count=0,
+        degraded=False,
+        outcome=None,
+        approver_sub=None,
+        approver_email=None,
     )
 
 

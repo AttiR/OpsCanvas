@@ -1,0 +1,4 @@
+{"id": "low_disk_p4", "alert_source": "cloudwatch", "alert_file": "low_disk_p4.json", "expected_severity": "P4"}
+{"id": "core_down_p1", "alert_source": "cloudwatch", "alert_file": "core_down_p1.json", "expected_severity": "P1"}
+{"id": "high_error_p2", "alert_source": "cloudwatch", "alert_file": "high_error_p2.json", "expected_severity": "P2"}
+{"id": "degraded_cache_p3", "alert_source": "cloudwatch", "alert_file": "degraded_cache_p3.json", "expected_severity": "P3"}

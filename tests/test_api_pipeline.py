@@ -46,10 +46,8 @@ class TestSynthesiser:
             "draft_slack_msg":  "🟠 P2 | payment-service | High error rate",
         }))]
 
-        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}):
-            with patch("app.agents.synthesiser.anthropic.Anthropic") as mock_anthropic:
-                mock_anthropic.return_value.messages.create.return_value = mock_response
-                result = run_synthesiser(self._make_state())
+        with patch("app.agents.synthesiser.call_llm", return_value=mock_response):
+            result = run_synthesiser(self._make_state())
 
         assert "incident_summary"  in result
         assert "proposed_actions"  in result
@@ -62,10 +60,8 @@ class TestSynthesiser:
         mock_response = MagicMock()
         mock_response.content = [MagicMock(text="This is not JSON at all.")]
 
-        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}):
-            with patch("app.agents.synthesiser.anthropic.Anthropic") as mock_anthropic:
-                mock_anthropic.return_value.messages.create.return_value = mock_response
-                result = run_synthesiser(self._make_state())
+        with patch("app.agents.synthesiser.call_llm", return_value=mock_response):
+            result = run_synthesiser(self._make_state())
 
         assert result["incident_summary"] != ""
         assert len(result["proposed_actions"]) > 0
@@ -82,16 +78,19 @@ class TestSynthesiser:
         assert "retry" in context.lower()
 
     def test_synthesiser_stops_at_max_retries(self):
-        """At max retries, returns error state without calling LLM."""
-        from app.agents.synthesiser import run_synthesiser, MAX_RETRIES
-        state = self._make_state(retry_count=MAX_RETRIES)
+        """At max feedback loops, returns escalated state without calling LLM."""
+        from app.agents.synthesiser import run_synthesiser
+        from app.core.reliability import max_feedback_loops
 
-        with patch("app.agents.synthesiser.anthropic.Anthropic") as mock_anthropic:
+        state = self._make_state(retry_count=max_feedback_loops())
+
+        with patch("app.agents.synthesiser.call_llm") as mock_llm:
             result = run_synthesiser(state)
-            mock_anthropic.assert_not_called()
+            mock_llm.assert_not_called()
 
-        assert "failed" in result["incident_summary"].lower()
-        assert result["retry_count"] == MAX_RETRIES
+        assert "feedback loops" in result["incident_summary"].lower()
+        assert result["outcome"] == "escalated"
+        assert result["retry_count"] == max_feedback_loops()
 
     def test_severity_emoji_mapping(self):
         from app.agents.synthesiser import _severity_emoji
@@ -189,17 +188,19 @@ class TestFeedbackLoop:
         state = self._make_state("rejected", retry_count=0)
         assert route_after_review(state) == "synthesiser"
 
-    def test_max_retries_forces_action(self):
-        """At max retries, even rejected routes to action (prevents infinite loop)."""
-        from app.graph.builder  import route_after_review
-        from app.agents.synthesiser import MAX_RETRIES
-        state = self._make_state("rejected", retry_count=MAX_RETRIES)
-        assert route_after_review(state) == "action"
+    def test_max_loops_escalates(self):
+        """At max feedback loops, rejected routes to escalate (no infinite loop)."""
+        from app.core.reliability import max_feedback_loops
+        from app.graph.builder import route_after_review
+
+        state = self._make_state("rejected", retry_count=max_feedback_loops())
+        assert route_after_review(state) == "escalate"
 
     def test_retry_count_increments_on_rejection(self):
-        """Ensure retry_count increases so max retries is eventually hit."""
-        from app.agents.synthesiser import MAX_RETRIES
-        assert MAX_RETRIES == 3  # sanity check the constant
+        """Ensure retry_count increases so max loops is eventually hit."""
+        from app.core.reliability import max_feedback_loops
+
+        assert max_feedback_loops() == 3
 
 
 # ── API contract tests ────────────────────────────────────────────
